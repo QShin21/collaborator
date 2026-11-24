@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "banxing-panel": {
+      "command": "python",
+      "args": ["-B", "-X", "utf8", "panel.py"],
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME", "APPDATA", "BANXING_HOME", "BANXING_PROVIDER",
+                   "BANXING_BASE_URL", "BANXING_MODEL", "BANXING_API_KEY"]
+    }
+  }
+}

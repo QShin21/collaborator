@@ -312,9 +312,33 @@ def _call_output(raw):
     return str(raw if isinstance(raw, str) else data), None
 
 
-def session_turns(lines):
+def _session_record(kind, payload):
+    """Translate the newer Codex item-completed message events."""
+    item = payload.get("item")
+    if kind == "eventmsg" and _kind(payload.get("type")) == "itemcompleted" and isinstance(item, dict):
+        what = _kind(item.get("type"))
+        if what in ("usermessage", "agentmessage"):
+            return kind, {"type": what, "message": _content_text(item.get("content"))}
+    return kind, payload
+
+
+def session_turns(lines, at_stop=None):
     """Turns of a Codex session file, with what was run and what came out."""
-    records = list(rollout._records(lines))
+    records = [_session_record(kind, payload) for kind, payload in rollout._records(lines)]
+    if at_stop is not None:
+        turn_id, final_answer = at_stop
+        # Stop runs before task_complete is written. Only use its final answer
+        # for the active turn identified by the last persisted start marker.
+        starts = (index for index in range(len(records) - 1, -1, -1)
+                  if records[index][0] == "eventmsg"
+                  and _kind(records[index][1].get("type")) in ("taskstarted", "turnstarted"))
+        start = next(starts, None)
+        if (start is None or records[start][1].get("turn_id") != turn_id
+                or not any(kind == "eventmsg" and _kind(payload.get("type")) == "usermessage"
+                           and rollout.user_text(payload.get("message") or "")
+                           for kind, payload in records[start + 1:])):
+            raise SourceError("stale", "the hook turn is not the latest turn in the session file")
+        records.append(("eventmsg", {"type": "task_complete", "last_agent_message": final_answer}))
     has_events = any(kind == "eventmsg" and _kind(p.get("type")) in ("usermessage", "agentmessage")
                      for kind, p in records)
     has_markers = any(kind == "eventmsg" and _kind(p.get("type")) in rollout._COMPLETE for kind, p in records)
@@ -389,13 +413,13 @@ def session_turns(lines):
     return tuple(result), ts.merge_gaps(gaps)
 
 
-def read_session(path):
+def read_session(path, *, at_stop=None):
     path = Path(path)
     try:
         if path.stat().st_size > MAX_FILE_BYTES:
             raise SourceError("too_large", path.name)
         with open(path, encoding="utf-8", errors="replace") as handle:
-            turns, gaps = session_turns(handle)
+            turns, gaps = session_turns(handle, at_stop=at_stop)
     except OSError as error:
         raise SourceError("missing" if not path.exists() else "unreadable", type(error).__name__) from error
     if not turns:

@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN" data-view="__BANXING_VIEW__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>伴行</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page: var(--color-background-primary, light-dark(#fafbf8, #171a19));
+      --card: var(--color-background-secondary, light-dark(#ffffff, #202523));
+      --text: var(--color-text-primary, light-dark(#172723, #f0f5f2));
+      --subtle: var(--color-text-secondary, light-dark(#54665f, #a6b6ae));
+      --line: var(--color-border-primary, light-dark(#dce5df, #3b4842));
+      --accent: light-dark(#195c4b, #9cddc9);
+      --accent-bg: light-dark(#e8f4ed, #263f36);
+      --on-accent: light-dark(#ffffff, #132820);
+      --error: light-dark(#9c332f, #f4a6a0);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      background: var(--page);
+      color: var(--text);
+      font: 14px/1.55 system-ui, "Microsoft YaHei UI", sans-serif;
+    }
+    main { max-width: 770px; margin: 0 auto; padding: clamp(18px, 5vw, 44px); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+    h1 { font-size: 25px; margin: 0; font-weight: 670; letter-spacing: -0.02em; }
+    h2 { font-size: 16px; margin: 0; font-weight: 650; }
+    p { margin: 0; }
+    .section { padding: clamp(16px, 4vw, 23px); border: 1px solid var(--line); border-radius: 15px; }
+    .section + .section { margin-top: 14px; }
+    .section { background: var(--card); }
+    .row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+    .subtle { color: var(--subtle); }
+    .hint { color: var(--subtle); margin: 10px 0 0; }
+    .route { margin: 4px 0 0; color: var(--subtle); overflow-wrap: anywhere; font-size: 13px; }
+    .status { background: var(--accent-bg); padding: 4px 10px; border-radius: 999px; color: var(--accent); font-size: 12px; }
+    .task-title { overflow-wrap: anywhere; }
+    .footer { margin-top: 16px; }
+    .footer:empty { display: none; }
+    button, input { font: inherit; }
+    button {
+      appearance: none; border: 1px solid var(--line); border-radius: 9px; padding: 8px 13px;
+      background: var(--card); color: var(--text); font-weight: 600; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-bg); }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:disabled { opacity: 0.53; cursor: default; }
+    button.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+    button.primary:hover:not(:disabled) { filter: brightness(1.12); background: var(--accent); }
+    .plain { border-color: transparent; background: transparent; color: var(--subtle); }
+    .danger { color: var(--error); }
+    label { display: block; font-weight: 600; margin-bottom: 5px; }
+    input {
+      width: 80px; border: 1px solid var(--line); border-radius: 8px;
+      background: var(--page); color: var(--text); padding: 7px 9px;
+    }
+    .slot { margin-top: 15px; }
+    pre {
+      white-space: pre-wrap; overflow-wrap: anywhere; font: inherit;
+      border-top: 1px solid var(--line); margin: 13px 0 0; padding: 12px 0 0;
+    }
+    .error { color: var(--error); }
+    .top { margin-top: 14px; }
+    @media (max-width: 420px) {
+      h1 { font-size: 21px; }
+      header { margin-bottom: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <main id="layout">
+    <header>
+      <h1 id="heading">伴行</h1>
+      <button class="plain" id="refresh" type="button">刷新</button>
+    </header>
+    <p id="message" class="subtle footer" role="status">正在连接本机伴行…</p>
+    <div id="controls" hidden>
+      <section class="section" id="task" hidden>
+        <div class="row">
+          <h2 id="task-title" class="task-title"></h2>
+          <span id="task-status" class="status"></span>
+        </div>
+        <p id="task-unavailable" class="hint" hidden>请在本机 Codex 任务中打开伴行。新任务可以先完成一轮，再刷新面板。</p>
+        <p id="hook-note" class="hint" hidden>第一次使用或更新后，请在 ChatGPT 的「设置 → Hooks」审阅伴行。审阅后，伴行才会在每轮结束时检查。</p>
+        <div id="start-controls" class="slot" hidden>
+          <label for="first">从第几轮开始</label>
+          <input id="first" type="number" step="1" min="1" value="1" required>
+          <p id="consent" class="hint"></p>
+          <button class="primary top" id="start" type="button">开始旁听</button>
+        </div>
+        <div id="active-controls" class="slot" hidden>
+          <p id="usage" class="subtle"></p>
+          <button class="danger top" type="button" id="end">结束并清除本机账本</button>
+        </div>
+      </section>
+      <section class="section">
+        <div class="row">
+          <div>
+            <h2 id="model-title">旁听模型</h2>
+            <p id="model-detail" class="route"></p>
+          </div>
+          <button id="edit" type="button">配置模型</button>
+        </div>
+        <p id="model-note" class="hint">密钥在本机窗口输入，由 Windows 加密保存。</p>
+      </section>
+      <section id="ledger" class="section" hidden>
+        <h2>账本</h2>
+        <pre id="ledger-text"></pre>
+      </section>
+    </div>
+    <p class="subtle footer" id="settings-help" hidden>开启旁听时，在目标 Codex 任务的标签页中选择「伴行」。</p>
+  </main>
+  <script>
+    "use strict";
+    const byId = (id) => document.getElementById(id);
+    const view = document.documentElement.dataset.view;
+    const openTool = view === "thread" ? "open_watch" : "open_settings";
+    byId("heading").textContent = view === "thread" ? "旁听当前任务" : "模型设置";
+    const pending = new Map();
+    let nextId = 0;
+    let data = null;
+    let editing = false;
+    let busy = false;
+    let editorPoll;
+    let inline = false;
+
+    function post(message) {
+      window.parent.postMessage({jsonrpc: "2.0", ...message}, "*");
+    }
+
+    function request(method, params) {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error("连接超时。请刷新面板。"));
+        }, 18000);
+        pending.set(id, (response) => {
+          clearTimeout(timeout);
+          if (response.error) reject(new Error(response.error.message || "伴行暂时无法完成操作。"));
+          else resolve(response.result);
+        });
+        post({id, method, params});
+      });
+    }
+
+    function applyTheme(context = {}) {
+      if (context.theme === "dark" || context.theme === "light") {
+        document.documentElement.style.colorScheme = context.theme;
+      }
+      for (const [key, value] of Object.entries(context.styles?.variables || {})) {
+        if (key.startsWith("--color-") && typeof value === "string") {
+          document.documentElement.style.setProperty(key, value);
+        }
+      }
+      if (context.displayMode) inline = context.displayMode === "inline";
+    }
+
+    window.addEventListener("message", (event) => {
+      if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+      const incoming = event.data;
+      if (incoming.method === "ui/notifications/tool-result") {
+        const snapshot = incoming.params?._meta?.banxing;
+        if (!data && snapshot?.model) render(snapshot);
+      } else if (incoming.method === "ui/notifications/host-context-changed") {
+        applyTheme(incoming.params);
+      } else if (incoming.method === "ping" && incoming.id != null) {
+        post({id: incoming.id, result: {}});
+      } else if (!incoming.method && pending.has(incoming.id)) {
+        const handle = pending.get(incoming.id);
+        pending.delete(incoming.id);
+        handle(incoming);
+      }
+    });
+
+    function message(text, error = false) {
+      byId("message").textContent = text;
+      byId("message").classList.toggle("error", error);
+    }
+
+    async function call(name, args) {
+      const result = await request("tools/call", {name, arguments: args});
+      const payload = result?._meta?.banxing;
+      if (result?.isError || !payload) {
+        throw new Error(payload?.error || "客户端未返回伴行面板的数据。");
+      }
+      return payload;
+    }
+
+    function render(next) {
+      data = next;
+      const {model, task} = next;
+      const offline = model.provider === "mock";
+      const watching = task?.status && task.status !== "off";
+      byId("controls").hidden = false;
+      byId("settings-help").hidden = view !== "global";
+      byId("task").hidden = view !== "thread";
+      byId("model-title").textContent = model.ready ? (offline ? "离线替身" : model.name) : "尚未配置模型";
+      byId("model-detail").textContent = offline || !model.origin ? "" : model.origin;
+      byId("edit").textContent = model.ready ? "修改模型" : "配置模型";
+      byId("edit").disabled = editing || model.locked;
+      byId("model-note").textContent = model.locked
+        ? "当前模型由本机环境变量配置。"
+        : "密钥在本机窗口输入，由 Windows 加密保存。";
+      byId("task-title").textContent = task?.title || "当前任务";
+      byId("task-unavailable").hidden = !!task;
+      byId("hook-note").hidden = !task || task.hookReady;
+      byId("start-controls").hidden = !task || !!watching;
+      byId("active-controls").hidden = !watching;
+      byId("start").disabled = busy || !model.ready || !task;
+      byId("end").disabled = busy;
+      byId("start").textContent = offline ? "开始离线旁听" : "开始旁听";
+      byId("consent").textContent = !model.ready ? "先配置旁听模型。"
+        : offline ? "使用离线替身。有判断结果时仅供流程演示，账本加密保存在本机。"
+        : "点击后，伴行可将范围内的新内容和核查所需的历史片段发送到 " + model.origin + "，并在本机加密保存账本。";
+      const states = {off: "未开启", waiting: "等待下一轮", watching: "旁听中",
+        model_changed: "模型或地址已变更", history_changed: "对话历史已变更",
+        source_unavailable: "本机任务记录暂不可读"};
+      const status = task?.status || "off";
+      byId("task-status").textContent = watching && !task.hookReady ? "待审阅钩子" : (states[status] || "检查暂未完成");
+      byId("usage").textContent = watching
+        ? ("起始第 " + task.first + " 轮 · 已核查至第 " + task.through + " 轮")
+        : "";
+      byId("ledger").hidden = !watching || !task.ledger || !task.through;
+      byId("ledger-text").textContent = task?.ledger || "";
+      if (!editing) message("");
+    }
+
+    async function refresh() {
+      render(await call(openTool, {}));
+    }
+
+    async function transact(operation) {
+      if (busy) return;
+      busy = true;
+      byId("refresh").disabled = true;
+      byId("start").disabled = true;
+      byId("end").disabled = true;
+      try {
+        await operation();
+      } catch (error) {
+        message(error.message, true);
+      } finally {
+        busy = false;
+        byId("refresh").disabled = false;
+        byId("start").disabled = !data?.model?.ready || !data?.task;
+        byId("end").disabled = false;
+      }
+    }
+
+    byId("refresh").addEventListener("click", () => transact(refresh));
+    function startWatch() {
+      const input = byId("first");
+      const first = input.valueAsNumber;
+      if (!input.reportValidity() || !Number.isSafeInteger(first) || !data?.model?.ready) return;
+      transact(async () => render(await call("start_watch", {token: data.token, first, route: data.model.route})));
+    }
+    byId("start").addEventListener("click", startWatch);
+    byId("first").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") startWatch();
+    });
+    byId("end").addEventListener("click", () => {
+      if (data?.task) transact(async () => render(await call("end_watch", {token: data.token})));
+    });
+    byId("edit").addEventListener("click", () => {
+      if (!data || editing) return;
+      transact(async () => {
+        await call("edit_model", {token: data.token});
+        editing = true;
+        byId("edit").disabled = true;
+        message("请在打开的本机窗口中填写并保存。");
+        const check = async () => {
+          try {
+            const latest = await call("panel_state", {token: data.token, modelOnly: true});
+            if (latest.editorOpen) {
+              editorPoll = setTimeout(check, 1200);
+              return;
+            }
+            editing = false;
+            await refresh();
+            if (latest.editorFailed) message("模型设置窗口无法打开。请检查本机 Python 是否包含 tkinter。", true);
+          } catch (error) {
+            editing = false;
+            byId("edit").disabled = !!data?.model?.locked;
+            message(error.message, true);
+          }
+        };
+        editorPoll = setTimeout(check, 1200);
+      });
+    });
+    window.addEventListener("pagehide", () => clearTimeout(editorPoll));
+
+    async function connect() {
+      if (window.parent === window) {
+        message("请从 ChatGPT 的伴行入口打开这个面板。");
+        byId("refresh").hidden = true;
+        return;
+      }
+      const initialized = await request("ui/initialize", {
+        protocolVersion: "2026-01-26", appInfo: {name: "Banxing", version: "0.2.1"},
+        appCapabilities: {availableDisplayModes: ["inline", "fullscreen"]},
+      });
+      applyTheme(initialized?.hostContext);
+      post({method: "ui/notifications/initialized", params: {}});
+      new ResizeObserver(() => {
+        if (inline) post({method: "ui/notifications/size-changed",
+          params: {height: Math.ceil(byId("layout").getBoundingClientRect().height),
+                   width: document.documentElement.clientWidth}});
+      }).observe(byId("layout"));
+      // Hosts usually provide the opening tool result. Request it on versions that omit it.
+      setTimeout(() => { if (!data && !busy) transact(refresh); }, 500);
+    }
+    connect().catch((error) => message(error.message, true));
+  </script>
+</body>
+</html>

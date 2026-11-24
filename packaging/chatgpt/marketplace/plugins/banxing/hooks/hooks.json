@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B -X utf8 -c \"import os, runpy, sys; sys.path.insert(0, os.environ['PLUGIN_ROOT']); runpy.run_module('banxing.companion', run_name='__main__')\" hook",
+            "timeout": 35
+          }
+        ]
+      }
+    ]
+  }
+}

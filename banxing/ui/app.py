@@ -93,7 +93,7 @@ class WrongThread(RuntimeError):
 
 
 class PetApp(View):
-    def __init__(self, settings, store, use_tray=True):
+    def __init__(self, settings, store, use_tray=True, *, model_only=False):
         self.settings = settings
         self.store = store
         self.watcher = None
@@ -134,6 +134,9 @@ class PetApp(View):
         self._tray = None
         self._tray_state = None
         self._quit = False
+
+        if model_only:
+            return
 
         self.pet = self._overlay_window()
         self.canvas = tk.Canvas(self.pet, width=self.size, height=self.size, highlightthickness=0,
@@ -857,10 +860,10 @@ class PetApp(View):
                     pass
         window.bind("<Destroy>", unwatch, add="+")
 
-    def open_model(self):
+    def open_model(self, apply_settings=None):
         """Which model reads alongside. Saving this sends nothing: a conversation is
         agreed to one at a time, in the dialog where it is chosen."""
-        settings, watcher = self.settings, self.watcher
+        settings = self.settings
         window = self._dialog(t("model_title"), key="model")
         if window is None:
             return
@@ -910,8 +913,9 @@ class PetApp(View):
                 window.destroy()
                 return
             try:
-                watcher.save_model(provider=provider.get(), model=model.get(), base_url=base_url.get(),
-                                   api_key=api_key.get(), effort=effort.get())
+                save_model = apply_settings or self.watcher.save_model
+                save_model(provider=provider.get(), model=model.get(), base_url=base_url.get(),
+                           api_key=api_key.get(), effort=effort.get())
             except ValueError as problem:
                 error.configure(text=self._wrapped(t("model_error_" + str(problem)), self.small, wide))
                 return
@@ -922,6 +926,7 @@ class PetApp(View):
         self._button(buttons, t("model_save"), save, primary=True).pack(side="right")
         self._button(buttons, t("cancel"), window.destroy).pack(side="right", padx=self.px(8))
         self._present(window)
+        return window
 
     def open_watch(self):
         """Choose the conversation to watch and its range — and agree to exactly that.

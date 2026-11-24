@@ -1,0 +1,21 @@
+{
+  "name": "banxing",
+  "version": "0.2.1",
+  "description": "让独立模型旁听一条长对话，核对它正在依赖的前提和证据。",
+  "author": {
+    "name": "Banxing"
+  },
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "伴行",
+    "shortDescription": "长对话的独立旁听和证据核查",
+    "longDescription": "通过 ChatGPT 导航中的伴行配置旁听模型。在目标 Codex 对话的伴行标签页开启旁听、查看账本和结束旁听。",
+    "developerName": "Banxing",
+    "category": "Productivity",
+    "capabilities": ["Interactive"],
+    "defaultPrompt": "用伴行打开离线演示。"
+  }
+}

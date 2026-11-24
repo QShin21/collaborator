@@ -101,7 +101,7 @@ class DocumentTests(unittest.TestCase):
     def test_the_test_count_in_the_ledger_is_the_real_one(self):
         loader = unittest.TestLoader()
         count = loader.discover(str(ROOT / "tests")).countTestCases()
-        match = re.search(r"Linux 上 (\d+) 项通过", self.read("docs/verification.md"))
+        match = re.search(r"当前测试集共有 (\d+) 项", self.read("docs/verification.md"))
         self.assertIsNotNone(match)
         self.assertEqual(int(match.group(1)), count)
 

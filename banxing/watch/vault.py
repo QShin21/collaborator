@@ -14,6 +14,8 @@ written by a newer version is neither read nor overwritten.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from .. import secretbox
@@ -79,11 +81,22 @@ def save(folder, ref, session):
     except secretbox.SecretError as error:
         raise VaultError("encrypt") from error
     target = path(folder)
+    temporary = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(stored, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                         prefix=NAME + ".", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(stored)
+        os.replace(temporary, target)
     except OSError as error:
         raise VaultError("write") from error
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load(folder):

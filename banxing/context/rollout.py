@@ -40,6 +40,23 @@ def sessions_dir(explicit=""):
     return (Path(home) if home else Path.home() / ".codex") / "sessions"
 
 
+def session_path(path, selected):
+    """Accept only the selected task's file under the physical sessions directory."""
+    path = Path(path).resolve(strict=True)
+    root = sessions_dir().resolve()
+    if not path.is_file() or not path.name.lower().endswith(selected + ".jsonl"):
+        raise ValueError("invalid session file")
+    if path.is_relative_to(root):
+        return path
+    # On Windows App Server may return an extended-length path (\\?\).
+    # Compare directory identities when spelling alone cannot establish containment.
+    if os.name == "nt" and root.is_dir():
+        for parent in path.parents:
+            if parent.name.casefold() == root.name.casefold() and parent.samefile(root):
+                return path
+    raise ValueError("invalid session file location")
+
+
 def user_text(text):
     """The user's own words from a stored user message, or "" for injected context."""
     text = clean(text)

@@ -1,0 +1,20 @@
+{
+  "name": "banxing-local",
+  "interface": {
+    "displayName": "伴行本地预览"
+  },
+  "plugins": [
+    {
+      "name": "banxing",
+      "source": {
+        "source": "local",
+        "path": "./plugins/banxing"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
