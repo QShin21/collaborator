@@ -3,9 +3,10 @@
 //! Nothing in this crate touches the network, the database or the operating system. It defines
 //! what the other crates pass to each other: the normalized transcript of a ChatGPT desktop
 //! thread, hook events, the task state shown in the panel, the structured results the reviewer
-//! models return, and user settings.
+//! models return, what a model call costs, and user settings.
 
 pub mod event;
+pub mod pricing;
 pub mod redact;
 pub mod review;
 pub mod settings;
