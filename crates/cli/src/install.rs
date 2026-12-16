@@ -145,6 +145,9 @@ fn copy_programs(options: &InstallOptions) -> Result<(), String> {
 pub fn stop_worker(paths: &Paths) -> bool {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
     let client = Client::new(collab_platform::endpoint::ipc_endpoint(paths), "cli");
+    if crate::startup::endpoint_missing(&client) {
+        return true;
+    }
     runtime.block_on(async {
         let short = Duration::from_secs(2);
         match client.call("shutdown", json!({}), short).await {
@@ -225,7 +228,6 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     let _ = writeln!(out, "Collaborator 卸载\n");
     if options.purge {
         let _ = writeln!(out, "将要删除：程序文件、插件、随 Windows 登录启动的设置、已保存的 API 密钥、本机的评审记录和设置。删除后无法恢复。\n");
-        let _ = write!(out, "继续卸载并删除全部本机数据？[y/N] ");
     } else {
         let _ = writeln!(
             out,
@@ -233,10 +235,11 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
              将会保留：本机的评审记录和设置（{data_dir}）。\n\
              如果要连本机数据一起删除，请取消，改用：collaborator.exe uninstall --purge\n"
         );
-        let _ = write!(out, "继续卸载并保留本机数据？[Y/n] ");
     }
-    let _ = out.flush();
     if !options.assume_yes {
+        let prompt = if options.purge { "继续卸载并删除全部本机数据？[y/N] " } else { "继续卸载并保留本机数据？[Y/n] " };
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
         let reply = answer().trim().to_ascii_lowercase();
         // Keeping data defaults to yes; deleting everything defaults to no.
         let confirmed = if options.purge { reply == "y" || reply == "yes" } else { reply.is_empty() || reply == "y" || reply == "yes" };
@@ -244,8 +247,6 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
             let _ = writeln!(out, "已取消，没有做任何改动。");
             return 1;
         }
-    } else {
-        let _ = writeln!(out);
     }
 
     let mut problems: Vec<String> = Vec::new();

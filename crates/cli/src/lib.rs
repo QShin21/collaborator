@@ -6,10 +6,13 @@
 
 pub mod args;
 pub mod codexcli;
+mod doctor;
 pub mod hookcmd;
 pub mod install;
+mod keywindow;
 pub mod plugin;
 pub mod record;
+mod startup;
 
 use args::Args;
 use collab_platform::Paths;
@@ -29,6 +32,7 @@ const USAGE: &str = "用法：collaborator <命令> [选项]
   --data-dir <目录>     使用另一个数据目录（开发和测试用）
   --codex <路径>        指定 codex 程序的位置
   --codex-home <目录>   指定 codex 的配置目录
+  --no-start            诊断时不启动后台进程
 ";
 
 fn paths_of(args: &Args) -> Paths {
@@ -61,6 +65,7 @@ pub fn collaborator_main() -> i32 {
     match args.command.as_deref() {
         Some("mcp") => serve_mcp(&paths),
         Some("hook") => hookcmd::run(&paths),
+        Some("doctor") => doctor::run(&paths, &args),
         Some("install") => {
             let options = install::InstallOptions {
                 paths,
@@ -137,6 +142,7 @@ pub fn collaboratorw_main() -> i32 {
     let paths = paths_of(&args);
     match args.command.as_deref() {
         Some("worker") => run_worker(paths, args.has("--stderr")),
+        Some("settings") => keywindow::run(paths),
         _ => 2,
     }
 }

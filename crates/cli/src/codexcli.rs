@@ -125,7 +125,8 @@ impl Codex {
     pub fn plugin_status(&self) -> Result<PluginStatus, String> {
         let listing = self.run_json(&["plugin", "list", "--json", "--marketplace", crate::plugin::MARKET_NAME])?;
         let id = format!("{}@{}", crate::plugin::PLUGIN_NAME, crate::plugin::MARKET_NAME);
-        let entry = listing["installed"].as_array().into_iter().flatten().find(|p| p["pluginId"] == id.as_str());
+        let installed = listing["installed"].as_array().ok_or_else(|| "插件列表的格式不对".to_string())?;
+        let entry = installed.iter().find(|p| p["pluginId"] == id.as_str());
         Ok(match entry {
             Some(p) => PluginStatus {
                 installed: p["installed"].as_bool().unwrap_or(true),

@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::time::Duration;
 
+const MODEL_LIST_LIMIT: usize = 16 * 1024 * 1024;
+
 impl Provider {
     pub async fn list_models(&self, timeout: Duration) -> Result<Vec<ModelInfo>, ProviderError> {
         let end = deadline(timeout)?;
@@ -26,7 +28,14 @@ impl Provider {
             if !(200..300).contains(&response.status) {
                 return Err(self.rejection(&mut response, end).await.error);
             }
-            let bytes = self.read_body(response.body.as_mut(), end, usize::MAX).await?;
+            // A valid JSON prefix followed by more data must not pass as the whole response.
+            let mut bytes = Vec::new();
+            while let Some(chunk) = self.chunk(response.body.as_mut(), end).await? {
+                if chunk.len() > MODEL_LIST_LIMIT - bytes.len() {
+                    return Err(ProviderError::WrongService("Model list exceeds 16 MiB".into()));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             let invalid = || ProviderError::WrongService("Expected a model list".into());
             let json: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
             for item in json[array].as_array().ok_or_else(invalid)? {

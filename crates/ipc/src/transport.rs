@@ -112,9 +112,9 @@ mod imp {
         loop {
             match ClientOptions::new().open(endpoint) {
                 Ok(client) => {
-                    use std::os::windows::io::AsRawHandle;
+                    use std::os::windows::io::AsHandle;
                     // A pipe created by another account under our name must not receive anything.
-                    if !collab_platform::win::security::pipe_owner_is_trusted(client.as_raw_handle()) {
+                    if !collab_platform::win::security::pipe_owner_is_trusted(client.as_handle()) {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pipe owner is not the current user"));
                     }
                     return Ok(Box::new(client));

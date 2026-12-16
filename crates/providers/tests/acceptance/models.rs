@@ -93,3 +93,45 @@ async fn page_cap_and_no_retries_for_lists() {
         assert_eq!(script.count(), 1);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_valid_model_list_at_the_limit_is_accepted_but_an_extra_byte_stops_the_read() {
+    let limit = 16 * 1024 * 1024;
+    let json = r#"{"data":[]}"#;
+    let body = json.to_owned() + &" ".repeat(limit - json.len());
+    let exact = raw(200, &body);
+    let oversized = chunks(200, &(body + " "), limit).tail(Tail::Pending);
+    let (provider, _) = client(OpenAiCompatible, OPENAI, vec![exact, oversized]);
+    assert_eq!(provider.list_models(seconds(30)).await, Ok(vec![]));
+    assert_eq!(provider.list_models(seconds(30)).await, Err(WrongService("Model list exceeds 16 MiB".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejections_use_the_first_nonempty_explanation_without_changing_the_error_code() {
+    for (body, expected) in [
+        (json!({"error":{"message":"nested"},"message":"outer"}), "nested"),
+        (json!({"error":"plain","message":"outer"}), "plain"),
+        (json!({"error":{"message":" "},"message":"outer","detail":"detail"}), "outer"),
+        (json!({"error":42,"detail":"detail","msg":"short"}), "detail"),
+        (json!({"detail":[{"msg":"first"},{"msg":"second"}],"msg":"short"}), "first"),
+        (json!({"detail":[{},{"msg":"second"}],"msg":"short","error_msg":"last"}), "short"),
+        (json!({"msg":"","error_msg":"last"}), "last"),
+        (json!(null), ""),
+    ] {
+        let (provider, _) = client(OpenAiCompatible, OPENAI, vec![raw(403, &body.to_string())]);
+        assert_eq!(provider.list_models(seconds(30)).await, Err(Forbidden(expected.into())));
+    }
+    let (provider, _) = client(OpenAiCompatible, OPENAI, vec![raw(429, r#"{"error":{"code":"insufficient_quota"},"detail":"credit"}"#)]);
+    assert_eq!(provider.list_models(seconds(30)).await, Err(Billing("credit".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn partially_masked_keys_lose_both_ends_but_keep_quotes_and_punctuation() {
+    let text = "echo 'tes***foo.' \"other•••xyz,\" `tesxxx!` abXXXxyz? tes...end; tes…x:)]} test-secret-xyz te***yz tes** other…";
+    let (provider, _) = client(OpenAiCompatible, OPENAI, vec![raw(401, text)]);
+    assert_eq!(provider.list_models(seconds(30)).await, Err(Auth("echo '***.' \"***,\" `***!` ***? ***; ***:)]} *** te***yz tes** other…".into())));
+    let mut conn = connection(OpenAiCompatible, OPENAI);
+    conn.api_key.clear();
+    let provider = Provider::with_transport(conn, Script::new(vec![raw(401, text)])).unwrap();
+    assert_eq!(provider.list_models(seconds(30)).await, Err(Auth(text.into())));
+}
