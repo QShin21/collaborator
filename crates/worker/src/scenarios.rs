@@ -1449,7 +1449,37 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     samples.keep("home.settings", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
     // What differs from one machine and one run to the next is put in as on a user's machine.
     let here = json!({ "ok": true, "pid": 4242, "data_dir": "C:\\Users\\me\\AppData\\Local\\Collaborator" });
-    samples.keep("home.health", and(bench.call("health", json!({ "args": {} })).await.unwrap(), here));
+    samples.keep("home.health", and(bench.call("health", json!({ "args": {} })).await.unwrap(), here.clone()));
+    // Asked for a diagnosis, the worker also asks the host for the hooks and each reviewer's
+    // service for its models. Neither is there on a bench, so what they would say is put in.
+    let hook = |event: &str, trust| collab_codex::HookInfo {
+        event: event.into(),
+        handler: "mcpTool".into(),
+        trust,
+        enabled: true,
+        plugin_id: Some("collaborator@collaborator-local".into()),
+        source: "plugin".into(),
+        source_path: Some("C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json".into()),
+        key: format!("collaborator@collaborator-local:hooks/hooks.json:{}:0:0", event.to_ascii_lowercase()),
+    };
+    let (trusted, waiting) = (collab_codex::HookTrust::Trusted, collab_codex::HookTrust::Untrusted);
+    let listed = [
+        hook("SessionStart", trusted),
+        hook("UserPromptSubmit", trusted),
+        hook("Stop", trusted),
+        hook("Interrupt", waiting),
+        hook("PostCompact", waiting),
+        collab_codex::HookInfo { plugin_id: Some("another@somewhere".into()), ..hook("Stop", trusted) },
+    ];
+    let checked = json!({
+        "hooks": crate::home::hooks_view(&listed),
+        "connections": [
+            crate::home::connection_line(&supervisor(1), Ok(12)),
+            crate::home::connection_line(&supervisor(2), Err(("auth".into(), "401 Unauthorized".into()))),
+        ],
+    });
+    assert_eq!((checked["hooks"]["total"].as_u64(), checked["hooks"]["trusted"].as_u64()), (Some(5), Some(3)));
+    samples.keep("home.health-deep", and(and(bench.call("health", json!({ "args": {} })).await.unwrap(), here), checked));
     let saved = bench.call("home.settings_update", json!({ "args": { "patch": { "intensity": "deep", "daily_budget_usd": 3 } } })).await.unwrap();
     bench.app.settle().await;
     samples.keep("settings-update.saved", and(saved, json!({ "ok": true })));
@@ -1832,6 +1862,6 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         let shot = &samples.0.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} was not taken")).1;
         assert_eq!(shot.pointer(what), Some(&shown), "{name} {what}");
     }
-    assert_eq!(samples.0.len(), 73);
+    assert_eq!(samples.0.len(), 74);
     samples.write();
 }

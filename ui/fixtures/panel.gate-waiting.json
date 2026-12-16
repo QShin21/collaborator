@@ -1,6 +1,6 @@
 {
   "version": 7,
-  "now_ms": 1797444460933,
+  "now_ms": 1797444818933,
   "setup_complete": true,
   "known": true,
   "scope": "ready",
@@ -60,7 +60,7 @@
     "not_started": 0,
     "gate": {
       "phase": "waiting",
-      "since_ms": 1797444460933,
+      "since_ms": 1797444818933,
       "text": "正在核实本轮结果，GPT 暂未结束"
     },
     "working_on": null
@@ -103,7 +103,7 @@
   "turns_seen": 1,
   "send_from_turn": 1,
   "events": 2,
-  "last_event_ms": 1797444460933,
+  "last_event_ms": 1797444818933,
   "paused": false,
   "auto_relay": true,
   "auto_gate": true

@@ -9,8 +9,8 @@
     "status": "synthesis_failed",
     "summary": "两家意见已收到，暂时无法生成综合结论。",
     "question": "",
-    "created_ms": 1797444460957,
-    "finished_ms": 1797444460958,
+    "created_ms": 1797444818960,
+    "finished_ms": 1797444818962,
     "detail": {
       "review": {
         "turn": 1,

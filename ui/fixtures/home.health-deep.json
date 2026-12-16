@@ -1,0 +1,132 @@
+{
+  "app_version": "0.1.0",
+  "protocol": 1,
+  "pid": 4242,
+  "started_ms": 1797444818868,
+  "now_ms": 1797444818913,
+  "data_dir": "C:\\Users\\me\\AppData\\Local\\Collaborator",
+  "database": {
+    "threads": 1,
+    "bytes": 114688,
+    "schema": 1
+  },
+  "pending_events": 0,
+  "last_event_ms": 1797444818899,
+  "host": {
+    "codex_path": null,
+    "codex_home": null,
+    "client_version": null
+  },
+  "setup_complete": true,
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude",
+      "ready": true,
+      "has_key": true
+    },
+    {
+      "seat": 2,
+      "name": "Gemini",
+      "ready": true,
+      "has_key": true
+    }
+  ],
+  "active_supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "history": {
+    "ok": true,
+    "code": null,
+    "reason": null
+  },
+  "budget": {
+    "today_usd": 0.18,
+    "daily_cap_usd": null,
+    "used_up": false
+  },
+  "budget_note": null,
+  "autostart": true,
+  "jobs_waiting": false,
+  "unfinished_rounds": 0,
+  "ok": true,
+  "hooks": {
+    "ok": true,
+    "total": 5,
+    "trusted": 3,
+    "items": [
+      {
+        "event": "SessionStart",
+        "handler": "mcpTool",
+        "trust": "trusted",
+        "enabled": true,
+        "plugin_id": "collaborator@collaborator-local",
+        "source": "plugin",
+        "source_path": "C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json",
+        "key": "collaborator@collaborator-local:hooks/hooks.json:sessionstart:0:0"
+      },
+      {
+        "event": "UserPromptSubmit",
+        "handler": "mcpTool",
+        "trust": "trusted",
+        "enabled": true,
+        "plugin_id": "collaborator@collaborator-local",
+        "source": "plugin",
+        "source_path": "C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json",
+        "key": "collaborator@collaborator-local:hooks/hooks.json:userpromptsubmit:0:0"
+      },
+      {
+        "event": "Stop",
+        "handler": "mcpTool",
+        "trust": "trusted",
+        "enabled": true,
+        "plugin_id": "collaborator@collaborator-local",
+        "source": "plugin",
+        "source_path": "C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json",
+        "key": "collaborator@collaborator-local:hooks/hooks.json:stop:0:0"
+      },
+      {
+        "event": "Interrupt",
+        "handler": "mcpTool",
+        "trust": "untrusted",
+        "enabled": true,
+        "plugin_id": "collaborator@collaborator-local",
+        "source": "plugin",
+        "source_path": "C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json",
+        "key": "collaborator@collaborator-local:hooks/hooks.json:interrupt:0:0"
+      },
+      {
+        "event": "PostCompact",
+        "handler": "mcpTool",
+        "trust": "untrusted",
+        "enabled": true,
+        "plugin_id": "collaborator@collaborator-local",
+        "source": "plugin",
+        "source_path": "C:\\Users\\me\\.codex\\plugins\\cache\\collaborator-local\\collaborator\\0.1.0\\hooks\\hooks.json",
+        "key": "collaborator@collaborator-local:hooks/hooks.json:postcompact:0:0"
+      }
+    ]
+  },
+  "connections": [
+    {
+      "seat": 1,
+      "name": "Claude",
+      "ok": true,
+      "status": "已连接，获取到 12 个模型"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini",
+      "ok": false,
+      "code": "auth",
+      "status": "连接失败：密钥无效"
+    }
+  ]
+}

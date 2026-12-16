@@ -477,12 +477,26 @@ async fn hooks(app: &App) -> Value {
     };
     let home = host.codex_home.as_deref().map(PathBuf::from);
     match collab_codex::list_hooks(&codex, home.as_deref(), app.paths.data_dir(), Duration::from_secs(20)).await {
-        Ok(all) => {
-            let ours: Vec<_> = all.iter().filter(|h| h.plugin_id.as_deref().is_some_and(|id| id.split('@').next() == Some(collab_core::PLUGIN_ID))).collect();
-            let trusted = ours.iter().filter(|h| matches!(h.trust, collab_codex::HookTrust::Trusted | collab_codex::HookTrust::Managed) && h.enabled).count();
-            json!({ "ok": true, "total": ours.len(), "trusted": trusted, "items": ours })
-        }
+        Ok(all) => hooks_view(&all),
         Err(e) => json!({ "ok": false, "code": e.code(), "reason": crate::history::reason_for(e.code()) }),
+    }
+}
+
+/// This plugin's hooks among all the host lists, and how many of them the user has trusted.
+pub(crate) fn hooks_view(all: &[collab_codex::HookInfo]) -> Value {
+    let ours: Vec<_> = all.iter().filter(|h| h.plugin_id.as_deref().is_some_and(|id| id.split('@').next() == Some(collab_core::PLUGIN_ID))).collect();
+    let trusted = ours.iter().filter(|h| matches!(h.trust, collab_codex::HookTrust::Trusted | collab_codex::HookTrust::Managed) && h.enabled).count();
+    json!({ "ok": true, "total": ours.len(), "trusted": trusted, "items": ours })
+}
+
+/// One reviewer's line in the diagnostics: how many models its service listed, or why it could
+/// not be asked (the failure's short code and what the service or the network layer said).
+pub(crate) fn connection_line(supervisor: &Supervisor, outcome: Result<usize, (String, String)>) -> Value {
+    match outcome {
+        Ok(count) => json!({ "seat": supervisor.seat, "name": supervisor.display_name(), "ok": true, "status": format!("已连接，获取到 {count} 个模型") }),
+        Err((code, detail)) => {
+            json!({ "seat": supervisor.seat, "name": supervisor.display_name(), "ok": false, "code": code, "status": format!("连接失败：{}", connection_reason(&code, &detail)) })
+        }
     }
 }
 
@@ -493,10 +507,7 @@ async fn connections_checked(app: &App, settings: &Settings) -> Vec<Value> {
             Ok(provider) => provider.list_models(LIST_TIMEOUT).await.map(|models| models.len()).map_err(|e| (e.code().to_string(), e.to_string())),
             Err(failure) => Err((failure.code, failure.message)),
         };
-        seats.push(match outcome {
-            Ok(count) => json!({ "seat": supervisor.seat, "name": supervisor.display_name(), "ok": true, "status": format!("已连接，获取到 {count} 个模型") }),
-            Err((code, detail)) => json!({ "seat": supervisor.seat, "name": supervisor.display_name(), "ok": false, "code": code, "status": format!("连接失败：{}", connection_reason(&code, &detail)) }),
-        });
+        seats.push(connection_line(supervisor, outcome));
     }
     seats
 }

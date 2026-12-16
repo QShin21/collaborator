@@ -1,6 +1,6 @@
 {
   "version": 16,
-  "now_ms": 1797444460926,
+  "now_ms": 1797444818927,
   "setup_complete": true,
   "known": true,
   "scope": "ready",
@@ -28,8 +28,8 @@
     "status": {
       "code": "checked",
       "turn": 1,
-      "at_ms": 1797444460925,
-      "text": "第 1 轮已检查 02:07"
+      "at_ms": 1797444818926,
+      "text": "第 1 轮已检查 02:13"
     },
     "stale_note": null
   },
@@ -124,7 +124,7 @@
         "status": "running",
         "summary": "",
         "question": "",
-        "created_ms": 1797444460926,
+        "created_ms": 1797444818926,
         "finished_ms": null
       }
     ]
@@ -157,7 +157,7 @@
   "turns_seen": 1,
   "send_from_turn": 1,
   "events": 2,
-  "last_event_ms": 1797444460924,
+  "last_event_ms": 1797444818924,
   "paused": false,
   "auto_relay": true,
   "auto_gate": false

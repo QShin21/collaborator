@@ -1,6 +1,6 @@
 {
   "version": 14,
-  "now_ms": 1797444460936,
+  "now_ms": 1797444818936,
   "setup_complete": true,
   "known": true,
   "scope": "ready",
@@ -28,8 +28,8 @@
     "status": {
       "code": "checked",
       "turn": 1,
-      "at_ms": 1797444460935,
-      "text": "第 1 轮已检查 02:07"
+      "at_ms": 1797444818935,
+      "text": "第 1 轮已检查 02:13"
     },
     "stale_note": null
   },
@@ -62,12 +62,12 @@
   "activity": {
     "running": true,
     "doing": null,
-    "since_ms": 1797444460936,
+    "since_ms": 1797444818936,
     "phases": [],
     "not_started": 0,
     "gate": {
       "phase": "blocked",
-      "since_ms": 1797444460933,
+      "since_ms": 1797444818933,
       "text": "本轮已自动返工一次，不再继续拦截。"
     },
     "working_on": null
@@ -126,8 +126,8 @@
         "status": "done",
         "summary": "测试 resume_twice 还在失败",
         "question": "",
-        "created_ms": 1797444460936,
-        "finished_ms": 1797444460936
+        "created_ms": 1797444818936,
+        "finished_ms": 1797444818936
       }
     ]
   },
@@ -159,7 +159,7 @@
   "turns_seen": 1,
   "send_from_turn": 1,
   "events": 2,
-  "last_event_ms": 1797444460933,
+  "last_event_ms": 1797444818933,
   "paused": false,
   "auto_relay": true,
   "auto_gate": true
