@@ -1,0 +1,1271 @@
+//! Scenarios: a scripted conversation and scripted reviewer models, with the real worker in
+//! between. Events go in the way the host sends them, and what the user would see comes out
+//! through the requests the panel makes.
+
+use crate::app::{App, Parts, lock};
+use crate::history::ScriptedHistory;
+use crate::{intake, snapshot};
+use collab_core::event::{Delivery, HookEnvelope, HookEvent};
+use collab_core::settings::{Consent, ProviderKind, Settings, Supervisor};
+use collab_core::transcript::{ExecStatus, Item, MessagePhase, ThreadOrigin, ThreadSnapshot, Turn, TurnStatus};
+use collab_core::util::now_ms;
+use collab_ipc::{Handler, Request, RpcError};
+use collab_platform::Paths;
+use collab_platform::creds::MemoryStore;
+use collab_storage::{Store, s};
+use collab_supervision::model::testing::Scripted;
+use collab_supervision::model::{Ask, Failure, Kind, Models};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::watch;
+
+const RELAY_FRAME: &str = "以下是独立评审模型对这条对话的意见，供你参考。";
+const GATE_FRAME: &str = "独立评审认为这一轮还不能结束：";
+
+// ---- the bench -----------------------------------------------------------------------------
+
+fn supervisor(seat: u8) -> Supervisor {
+    let (kind, fast, strong) = if seat == 1 {
+        (ProviderKind::Anthropic, "claude-haiku-5-5", "claude-opus-5-5")
+    } else {
+        (ProviderKind::Gemini, "gemini-4-hydrogen", "gemini-4-carbon")
+    };
+    let base_url = kind.default_base_url().unwrap().to_string();
+    Supervisor {
+        seat,
+        kind,
+        base_url: base_url.clone(),
+        shares_seat1_connection: false,
+        fast_model: Some(fast.to_string()),
+        strong_model: Some(strong.to_string()),
+        consented_base_url: Some(base_url),
+        proxy: None,
+    }
+}
+
+/// Settings of a user who finished the first-run setup a minute ago.
+fn settings(seats: u8) -> Settings {
+    Settings {
+        supervisors: (1..=seats).map(supervisor).collect(),
+        consent: Consent { agreed_at_ms: Some(now_ms() - 60_000), include_existing_threads: false },
+        ..Settings::default()
+    }
+}
+
+struct Bench {
+    app: Arc<App>,
+    history: Arc<ScriptedHistory>,
+    models: Arc<Scripted>,
+    _shutdown: watch::Receiver<bool>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Bench {
+    fn new(settings: Settings, models: Scripted) -> Bench {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.save_settings(&settings).unwrap();
+        let history = Arc::new(ScriptedHistory::default());
+        let models = Arc::new(models);
+        let parts = Parts { creds: Box::new(MemoryStore::default()), history: Box::new(history.clone()), models: Some(models.clone() as Arc<dyn Models>) };
+        let (app, shutdown) = App::with(Paths::at(tmp.path()), store, parts).unwrap();
+        Bench { app, history, models, _shutdown: shutdown, _tmp: tmp }
+    }
+
+    /// A hook event arrives; everything it sets off has finished when this returns.
+    async fn hook(&self, thread: &str, event: HookEvent) -> Value {
+        let answer = self.hook_only(thread, event);
+        self.app.settle().await;
+        answer
+    }
+
+    /// A hook event arrives and is answered. The work it sets off goes on.
+    fn hook_only(&self, thread: &str, event: HookEvent) -> Value {
+        let envelope = HookEnvelope {
+            thread_id: thread.into(),
+            session_id: Some(thread.into()),
+            received_at_ms: now_ms(),
+            delivery: Delivery::McpTool,
+            agent_id: None,
+            event,
+        };
+        intake::hook(&self.app, &json!({ "envelope": envelope, "host": {} })).unwrap()
+    }
+
+    /// A request from the panel of `thread`, the way the MCP server passes it on.
+    async fn panel(&self, method: &str, thread: &str, args: Value) -> Result<Value, RpcError> {
+        let mut args = args;
+        args["token"] = json!(self.app.tokens.issue(thread));
+        let answer = self.call(&format!("panel.{method}"), json!({ "args": args, "host_thread_id": thread })).await;
+        self.app.settle().await;
+        answer
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.app.handle(Request { v: collab_core::IPC_PROTOCOL_VERSION, id: 1, method: method.to_string(), params, client: "test".to_string() }).await
+    }
+
+    fn snapshot(&self, thread: &str) -> Value {
+        snapshot::build(&self.app, thread).unwrap()
+    }
+
+    fn count(&self, kind: Kind) -> usize {
+        self.models.count(kind)
+    }
+
+    /// Everything a kind of request showed the models, as one text per request.
+    fn shown(&self, kind: Kind) -> Vec<String> {
+        self.models.requests(kind).iter().map(|(_, _, ask)| ask.text()).collect()
+    }
+
+    fn checks(&self, thread: &str) -> Vec<(u32, String, Option<String>)> {
+        self.app.store.turns(thread).unwrap().into_iter().map(|row| (row.number, row.check_status, row.check_error)).collect()
+    }
+}
+
+// ---- conversations -------------------------------------------------------------------------
+
+fn item_id() -> String {
+    collab_core::util::random_hex(6)
+}
+
+fn user(text: &str) -> Item {
+    Item::UserMessage { id: item_id(), text: text.to_string(), attachments: 0 }
+}
+
+fn said(text: &str) -> Item {
+    Item::AgentMessage { id: item_id(), text: text.to_string(), phase: MessagePhase::Final, questions: Vec::new() }
+}
+
+fn ran(command: &str, exit_code: i32, output: &str) -> Item {
+    Item::Command {
+        id: item_id(),
+        command: command.to_string(),
+        cwd: None,
+        exit_code: Some(exit_code),
+        status: if exit_code == 0 { ExecStatus::Completed } else { ExecStatus::Failed },
+        output: output.to_string(),
+        duration_ms: Some(1200),
+    }
+}
+
+/// One conversation in the host, and the hooks the host fires as it goes on.
+struct Talk<'a> {
+    bench: &'a Bench,
+    id: String,
+    cwd: Option<String>,
+    created_at_ms: i64,
+    origin: ThreadOrigin,
+    turns: Vec<Turn>,
+}
+
+impl<'a> Talk<'a> {
+    fn new(bench: &'a Bench, id: &str) -> Talk<'a> {
+        Talk { bench, id: id.to_string(), cwd: Some("/work/orders".to_string()), created_at_ms: now_ms(), origin: ThreadOrigin::Interactive, turns: Vec::new() }
+    }
+
+    /// Make the host's history say what this conversation has come to.
+    fn publish(&self) {
+        let snapshot = ThreadSnapshot {
+            thread_id: self.id.clone(),
+            cwd: self.cwd.clone(),
+            title: Some("订单导入".to_string()),
+            origin: self.origin,
+            created_at_ms: Some(self.created_at_ms),
+            turns: self.turns.clone(),
+            ..Default::default()
+        };
+        self.bench.history.set(&self.id, snapshot);
+    }
+
+    fn turn_id(&self) -> String {
+        self.turns.last().map(|turn| turn.id.clone()).unwrap_or_default()
+    }
+
+    /// The user sends a message. Read from a second process, the host shows the turn that has
+    /// just begun as interrupted, and the one before it as completed by now.
+    fn begin(&mut self, text: &str) -> HookEvent {
+        if let Some(previous) = self.turns.last_mut().filter(|turn| turn.status == TurnStatus::Interrupted) {
+            previous.status = TurnStatus::Completed;
+        }
+        let id = format!("turn-{}", self.turns.len() + 1);
+        self.turns.push(Turn { id: id.clone(), status: TurnStatus::Interrupted, started_at_ms: Some(now_ms()), items: vec![user(text)], ..Default::default() });
+        self.publish();
+        HookEvent::UserPromptSubmit { turn_id: id, prompt: text.to_string() }
+    }
+
+    /// The assistant does its work and stops. The host fires the hook before it closes the turn.
+    fn end(&mut self, items: Vec<Item>) -> HookEvent {
+        self.end_with(items, false)
+    }
+
+    fn end_with(&mut self, items: Vec<Item>, stop_hook_active: bool) -> HookEvent {
+        let turn = self.turns.last_mut().unwrap();
+        turn.items.extend(items);
+        let last = turn.final_answer().map(str::to_string);
+        let turn_id = turn.id.clone();
+        self.publish();
+        HookEvent::Stop { turn_id, last_assistant_message: last, stop_hook_active }
+    }
+
+    async fn says(&mut self, text: &str) -> Value {
+        let event = self.begin(text);
+        self.bench.hook(&self.id, event).await
+    }
+
+    async fn answers(&mut self, items: Vec<Item>) -> Value {
+        let event = self.end(items);
+        self.bench.hook(&self.id, event).await
+    }
+
+    /// One whole turn; returns what the two hooks answered.
+    async fn turn(&mut self, text: &str, items: Vec<Item>) -> (Value, Value) {
+        (self.says(text).await, self.answers(items).await)
+    }
+}
+
+// ---- what the models say -------------------------------------------------------------------
+
+fn quick(turn_type: &str, verdict: &str, reason: &str) -> Value {
+    json!({ "turn_type": turn_type, "direction": { "verdict": verdict, "reason": reason } })
+}
+
+fn and(mut base: Value, more: Value) -> Value {
+    for (key, value) in more.as_object().unwrap() {
+        base[key] = value.clone();
+    }
+    base
+}
+
+fn new_task() -> Value {
+    json!({
+        "kind": "new_task", "worth_planning": false,
+        "task": "给订单导入加断点续传，重复导入不能产生重复行",
+        "constraints": ["不改现有表结构"], "acceptance": ["中断后重跑不产生重复行"]
+    })
+}
+
+fn follow_up() -> Value {
+    json!({ "kind": "follow_up" })
+}
+
+/// The numbers a listing gives to its entries of one kind (`C` claims, `N` steps, …).
+fn numbers(listing: &str, prefix: char) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|rest| rest.chars().take_while(char::is_ascii_alphanumeric).collect::<String>())
+        .filter(|id| id.starts_with(prefix) && id.len() > 1 && id[1..].chars().all(|c| c.is_ascii_digit()))
+        .collect()
+}
+
+/// A synthesis that takes up everything the reviewers said.
+fn adopt_all(verdict: &'static str, conclusion: &'static str) -> impl Fn(&Ask) -> Result<Value, Failure> + Send + Sync + 'static {
+    move |ask| {
+        let listing = &ask.blocks[0].text;
+        let groups: Vec<Value> = numbers(listing, 'C')
+            .iter()
+            .map(|id| json!({ "topic": format!("意见 {id}"), "claim_ids": [id], "relation": "single", "reason": "有依据", "adopted": [id] }))
+            .collect();
+        Ok(json!({
+            "groups": groups,
+            "next_step_ids": numbers(listing, 'N'), "rework_ids": numbers(listing, 'R'), "decision_ids": numbers(listing, 'D'),
+            "reply_id": "", "uncertain": [], "verdict": verdict, "conclusion": conclusion,
+        }))
+    }
+}
+
+fn strict_review() -> Value {
+    json!({
+        "summary": "偏离了目标：在做没人要求的查询优化", "verdict": "maybe_off",
+        "claims": [{ "text": "改索引不在这次任务里", "kind": "risk", "severity": "medium", "evidence": "第 2 轮：“改了三个索引”" }],
+        "next_steps": [{ "text": "先补上中断后重跑的测试", "done_when": "cargo test import 全部通过", "basis": "验收标准要求重跑不产生重复行" }],
+        "rework": ["撤回对索引的改动，或者说明它和断点续传的关系"],
+        "decisions": [{ "question": "索引的改动要不要保留？", "options": [{ "label": "撤回", "cost": "查询保持原样" }, { "label": "保留", "cost": "需要单独验证" }], "recommended": 0, "why": "它不在这次目标里" }],
+        "reply_for_user": "", "uncertain": []
+    })
+}
+
+fn mild_review() -> Value {
+    json!({
+        "summary": "主线还在，但多做了别的", "verdict": "maybe_off",
+        "claims": [{ "text": "游标表的做法可行", "kind": "confirm", "severity": "low", "evidence": "第 1 轮：“加一张游标表记录进度”" }],
+        "next_steps": [{ "text": "给游标表加唯一约束", "done_when": "重复导入同一文件行数不变", "basis": "" }],
+        "rework": [], "decisions": [], "reply_for_user": "", "uncertain": []
+    })
+}
+
+/// Two reviewers, a task that is under way, and a second turn that wanders off.
+fn drifting() -> Scripted {
+    Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Intake, follow_up())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "在按目标实现导入"))
+        .answer(
+            1,
+            Kind::Quick,
+            and(
+                quick("continue", "maybe_off", "优化查询不在目标里"),
+                json!({ "next_steps": [{ "text": "回到断点续传，先把测试补上", "done_when": "", "basis": "" }] }),
+            ),
+        )
+        .answer(1, Kind::Quick, quick("continue", "on_track", "回到了目标上"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "方向没有问题"))
+        .answer(2, Kind::Quick, quick("continue", "maybe_off", "改索引和这次任务无关"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "在补测试"))
+        .answer(1, Kind::Review, strict_review())
+        .answer(2, Kind::Review, mild_review())
+        .script(1, Kind::Synthesis, adopt_all("maybe_off", "方向偏了：这一轮在优化查询，而目标是断点续传"))
+}
+
+async fn two_turns(talk: &mut Talk<'_>) {
+    talk.turn("给订单导入加断点续传，重复导入不能产生重复行", vec![said("我先加一张游标表记录进度。")]).await;
+    talk.turn("继续", vec![ran("cargo bench", 0, "query 12ms -> 7ms"), said("我顺手把查询也优化了，改了三个索引。")]).await;
+}
+
+// ---- scenarios -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_turn_is_checked_when_it_ends_and_the_panel_says_what_was_found() {
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+
+    let sent = talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    assert_eq!(sent, json!({ "output": {} }), "nothing is known yet, so nothing is said");
+    // The message alone is enough to know what the task is.
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["scope"], "ready");
+    assert_eq!(snap["goal"]["text"], "给订单导入加断点续传，重复导入不能产生重复行");
+    assert_eq!(snap["goal"]["constraints"][0]["text"], "不改现有表结构");
+    assert_eq!(snap["goal"]["acceptance"][0]["text"], "中断后重跑不产生重复行");
+    assert_eq!((bench.count(Kind::Intake), bench.count(Kind::Quick)), (1, 0), "a running turn is not judged");
+    assert_eq!(snap["activity"]["running"], true);
+    assert_eq!(snap["top"]["label"], "还没有判断");
+    assert_eq!(snap["send_from_turn"], 1);
+
+    talk.answers(vec![said("我先加一张游标表记录进度。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(bench.count(Kind::Quick), 2, "one check by each reviewer");
+    assert_eq!(bench.checks("th-1"), [(1, s::CHECK_DONE.to_string(), None)]);
+    assert_eq!((snap["top"]["verdict"].as_str(), snap["top"]["label"].as_str()), (Some("on_track"), Some("方向正常")));
+    assert_eq!(snap["top"]["status"]["code"], "checked");
+    assert!(snap["top"]["status"]["text"].as_str().unwrap().starts_with("第 1 轮已检查 "));
+    assert_eq!(snap["activity"]["running"], false);
+    let notes = snap["direction"]["notes"].as_array().unwrap();
+    assert_eq!(
+        notes.iter().map(|n| (n["name"].as_str().unwrap(), n["reason"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("Claude", "在按目标实现导入"), ("Gemini", "方向没有问题")]
+    );
+    assert_eq!(snap["supervisors"], json!([{ "seat": 1, "name": "Claude" }, { "seat": 2, "name": "Gemini" }]));
+    assert_eq!(bench.count(Kind::Review), 0, "nothing called for the strong models");
+
+    // What the reviewers were shown: the turn as it ended, not as "interrupted by the user".
+    let shown = bench.shown(Kind::Quick);
+    assert!(shown[0].contains("### 第 1 轮（已完成）") && shown[0].contains("我先加一张游标表记录进度。"), "{}", shown[0]);
+    // The calls are on record with what they cost.
+    assert_eq!(snap["usage"]["by_seat"].as_array().unwrap().len(), 2);
+    assert!(snap["usage"]["thread_usd"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn a_drifting_turn_is_reported_reviewed_and_passed_on_once() {
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+
+    // Both fast models say the direction is off: the strong models are called in.
+    assert_eq!((bench.count(Kind::Quick), bench.count(Kind::Review), bench.count(Kind::Synthesis)), (4, 2, 1));
+    let snap = bench.snapshot("th-1");
+    let review = &snap["reviews"]["items"][0];
+    assert_eq!(
+        (review["kind"].as_str(), review["trigger_label"].as_str(), review["status"].as_str(), review["turn"].as_u64()),
+        (Some("review"), Some("可能偏离目标"), Some("done"), Some(2))
+    );
+    assert_eq!(review["summary"], "方向偏了：这一轮在优化查询，而目标是断点续传");
+    assert_eq!((snap["top"]["verdict"].as_str(), snap["top"]["from_review"].as_i64()), (Some("maybe_off"), review["id"].as_i64()));
+    assert_eq!(snap["top"]["reason"], "方向偏了：这一轮在优化查询，而目标是断点续传");
+    // The review's suggestions replaced the check's, each with who made it.
+    let steps = snap["advice"]["items"].as_array().unwrap();
+    assert_eq!(
+        steps.iter().map(|step| (step["text"].as_str().unwrap(), step["source"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("先补上中断后重跑的测试", "Claude"), ("给游标表加唯一约束", "Gemini")]
+    );
+    assert!(steps[0]["preview"].as_str().unwrap().starts_with("【来自 Collaborator 的建议】\n下一步建议：先补上中断后重跑的测试"));
+    assert_eq!(snap["advice"]["rework"][0]["text"], "撤回对索引的改动，或者说明它和断点续传的关系");
+    let decision = &snap["decisions"][0];
+    assert_eq!(
+        (decision["question"].as_str(), decision["status"].as_str(), decision["recommended"].as_u64()),
+        (Some("索引的改动要不要保留？"), Some("pending"), Some(0))
+    );
+
+    // The user's next message carries the remarks to the assistant, and the user is told so.
+    let sent = talk.says("继续").await;
+    let relayed = sent["output"]["additional_context"].as_str().unwrap();
+    assert!(relayed.starts_with(RELAY_FRAME), "{relayed}");
+    assert!(relayed.contains("- 方向判断：可能偏离。方向偏了：这一轮在优化查询，而目标是断点续传。"), "{relayed}");
+    assert!(relayed.contains("- 建议下一步：先补上中断后重跑的测试（做到的标准：cargo test import 全部通过）。"), "{relayed}");
+    assert!(relayed.contains("- 需要返工：撤回对索引的改动，或者说明它和断点续传的关系。"), "{relayed}");
+    assert_eq!(
+        sent["output"]["system_message"], "Collaborator：方向可能偏离；有 1 件事需要你决定；已把 4 条评审意见附给 GPT。详情见 Collaborator 面板。",
+        "everything there is to mention, in one line"
+    );
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["advice"]["items"][0]["state"], "relayed");
+    assert_eq!(snap["advice"]["last_relay"]["text"], "已自动转达 4 条意见");
+    assert_eq!(snap["advice"]["last_relay"]["turn"], 3);
+    let relay = snap["reviews"]["items"].as_array().unwrap().iter().find(|item| item["kind"] == "relay").unwrap();
+    assert_eq!(relay["trigger_label"], "自动转达");
+    let detail = bench.panel("review_detail", "th-1", json!({ "round_id": relay["id"] })).await.unwrap();
+    assert_eq!(detail["round"]["detail"]["text"].as_str(), Some(relayed), "the panel shows the very words that were attached");
+
+    // Said once: the next message carries nothing, and nothing is announced.
+    talk.answers(vec![said("好，我先把测试补上。")]).await;
+    let again = talk.says("继续").await;
+    assert_eq!(again, json!({ "output": {} }));
+    assert_eq!(bench.snapshot("th-1")["top"]["verdict"], "on_track", "the newer check stands, not the older review");
+}
+
+#[tokio::test]
+async fn remarks_of_a_check_are_only_passed_on_when_the_direction_is_off() {
+    // One reviewer, direction fine, a suggestion made in passing.
+    let suggestion = json!({ "next_steps": [{ "text": "给导入加一个进度日志", "done_when": "", "basis": "" }] });
+    let models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, and(quick("continue", "on_track", "在按目标实现"), suggestion));
+    let bench = Bench::new(settings(1), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("我先加一张游标表。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["advice"]["items"][0]["text"].as_str(), snap["advice"]["items"][0]["source"].as_str()), (Some("给导入加一个进度日志"), Some("Claude")));
+    let sent = talk.says("继续").await;
+    assert_eq!(sent, json!({ "output": {} }), "a passing suggestion does not interrupt the conversation");
+    assert_eq!(bench.snapshot("th-1")["advice"]["items"][0]["state"], "new", "it stays in the panel for the user to send");
+
+    // With relaying switched off nothing is attached even when the direction is off.
+    let mut quiet = settings(2);
+    quiet.auto_relay = false;
+    let bench = Bench::new(quiet, drifting());
+    let mut talk = Talk::new(&bench, "th-2");
+    two_turns(&mut talk).await;
+    let sent = talk.says("继续").await;
+    assert_eq!(sent["output"].get("additional_context"), None);
+    assert_eq!(sent["output"]["system_message"], "Collaborator：方向可能偏离；有 1 件事需要你决定。详情见 Collaborator 面板。");
+}
+
+#[tokio::test]
+async fn a_new_task_gets_independent_plans_before_the_assistant_shows_its_own() {
+    let plan = |approach: &str, question: &str, choice: &str| {
+        json!({
+            "approach": approach,
+            "points": [{ "question": question, "choice": choice, "why": "实现简单", "alternatives": "" }],
+            "steps": ["建游标表", "改导入循环"], "risks": ["并发导入"], "acceptance": ["中断后重跑行数不变"], "questions": []
+        })
+    };
+    let compare = |ask: &Ask| {
+        let points = numbers(&ask.blocks[0].text, 'P');
+        Ok(json!({
+            "points": [{ "question": "进度记在哪里？", "gpt": "记在内存里", "point_ids": points, "recommendation": "记在游标表里", "reason": "进程重启后内存里的进度就没了" }],
+            "decisions": [{ "question": "进度记在哪里？", "options": [{ "label": "游标表", "cost": "多一张表" }, { "label": "内存", "cost": "重启后丢失" }], "recommended": 0, "why": "要求中断后能续上" }]
+        }))
+    };
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, and(new_task(), json!({ "worth_planning": true })))
+        .answer(1, Kind::Intake, json!({ "kind": "answer" }))
+        .answer(1, Kind::Proposal, plan("用游标表记录每个文件导到哪一行", "进度记在哪里？", "数据库里的游标表"))
+        .answer(2, Kind::Proposal, plan("按文件哈希去重，再记录偏移量", "怎么避免重复行？", "唯一索引加 upsert"))
+        .answer(1, Kind::Quick, quick("plan_proposed", "on_track", "提了方案"))
+        .answer(2, Kind::Quick, quick("plan_proposed", "on_track", "方案和目标一致"))
+        .script(1, Kind::Compare, compare);
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+
+    talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    assert_eq!(bench.count(Kind::Proposal), 2, "each reviewer writes its own plan as soon as the task is stated");
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["plans"]["state"].as_str(), snap["plans"]["summary"].as_str()), (Some("proposed"), Some("各监督方各出了一份独立方案")));
+    assert_eq!(snap["reviews"]["count"], 0, "plans are not a review record");
+
+    talk.answers(vec![said("我的方案：把进度记在内存里，导完一批提交一次。可以吗？")]).await;
+    // The plans were written without sight of the assistant's.
+    assert!(bench.shown(Kind::Proposal).iter().all(|text| !text.contains("记在内存里")));
+    assert_eq!((bench.count(Kind::Compare), bench.count(Kind::Review)), (1, 0), "the comparison stands in for a review of the plan");
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["plans"]["state"], "compared");
+    let point = &snap["plans"]["points"][0];
+    assert_eq!((point["gpt"].as_str(), point["recommendation"].as_str()), (Some("记在内存里"), Some("记在游标表里")));
+    assert_eq!(snap["plans"]["points"].as_array().unwrap().len(), 1, "both plans' points were covered");
+    assert_eq!(snap["decisions"][0]["question"], "进度记在哪里？");
+    let record = &snap["reviews"]["items"][0];
+    assert_eq!((record["kind"].as_str(), record["trigger_label"].as_str()), (Some("compare"), Some("方案对比")));
+    assert_eq!(record["summary"], "对照各方的独立方案，看了 1 个决策点");
+
+    // The user is told at the next moment they are looking.
+    let sent = talk.says("可以").await;
+    assert_eq!(sent["output"]["system_message"], "Collaborator：评审有结论了，有 1 件事需要你决定。详情见 Collaborator 面板。");
+    assert_eq!(bench.count(Kind::Proposal), 2, "no new plans for a message that only answers");
+
+    // Nor when the fast model takes a later message for the same task stated again.
+    bench.models.replace(1, Kind::Intake, Ok(and(new_task(), json!({ "worth_planning": true }))));
+    talk.answers(vec![said("好，那我改成游标表。")]).await;
+    talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    assert_eq!(bench.count(Kind::Proposal), 2);
+    assert_eq!(bench.snapshot("th-1")["goal"]["version"], 1);
+}
+
+#[tokio::test]
+async fn the_gate_holds_the_end_of_a_turn_and_sends_the_assistant_back_once() {
+    let unfinished = json!({ "blocking": ["测试 resume_twice 还在失败"] });
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, and(quick("claims_done", "maybe_off", "说做完了，但测试是失败的"), unfinished.clone()))
+        .answer(2, Kind::Quick, and(quick("claims_done", "maybe_off", "测试没有通过"), unfinished))
+        .answer(1, Kind::Quick, quick("claims_done", "on_track", "测试通过了"))
+        .answer(2, Kind::Quick, quick("claims_done", "on_track", "已经做完"))
+        .answer(1, Kind::Review, json!({ "summary": "做完了，测试通过", "verdict": "on_track", "claims": [], "next_steps": [], "rework": [], "decisions": [] }))
+        .answer(2, Kind::Review, json!({ "summary": "可以结束", "verdict": "on_track", "claims": [], "next_steps": [], "rework": [], "decisions": [] }))
+        .script(1, Kind::Synthesis, adopt_all("on_track", "这一轮做完了，测试通过"));
+    let mut with_gate = settings(2);
+    with_gate.auto_gate = true;
+    let bench = Bench::new(with_gate, models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+
+    // The turn ends. The hook is told to come back and wait, and the check starts.
+    let stop = talk.end(vec![ran("cargo test import", 101, "test resume_twice ... FAILED"), said("导入已经全部完成。")]);
+    let held = bench.hook_only("th-1", stop);
+    assert_eq!(held, json!({ "output": {}, "gate_wait_ms": 60_000 }));
+    assert_eq!(bench.snapshot("th-1")["activity"]["gate"]["text"], "正在核实本轮结果，GPT 暂未结束");
+    let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
+    let reason = verdict["block_reason"].as_str().unwrap();
+    assert!(reason.starts_with(GATE_FRAME) && reason.contains("测试 resume_twice 还在失败"), "{reason}");
+    assert!(verdict["system_message"].as_str().unwrap().contains("评审认为这一轮还没做完，已让 GPT 继续"), "{verdict}");
+    bench.app.settle().await;
+    assert_eq!(bench.count(Kind::Review), 0, "the strong models wait for what the turn ends with");
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["activity"]["running"].as_bool(), snap["activity"]["gate"]["phase"].as_str()), (Some(true), Some("blocked")));
+    let gate = &snap["reviews"]["items"][0];
+    assert_eq!(
+        (gate["kind"].as_str(), gate["trigger_label"].as_str(), gate["summary"].as_str()),
+        (Some("gate"), Some("自动把关"), Some("测试 resume_twice 还在失败"))
+    );
+
+    // The assistant goes on in the same turn and stops again. It is not held a second time.
+    talk.turns.last_mut().unwrap().items.push(Item::HookPrompt { id: item_id(), text: reason.to_string() });
+    let stop = talk.end_with(vec![ran("cargo test import", 0, "test resume_twice ... ok"), said("修好了，测试通过。")], true);
+    let second = bench.hook("th-1", stop).await;
+    assert_eq!(second.get("gate_wait_ms"), None, "{second}");
+    assert_eq!(bench.count(Kind::Quick), 4, "the turn was checked again as it ended");
+    assert_eq!(bench.count(Kind::Review), 2, "and now the strong models look at the finished work");
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["top"]["verdict"].as_str(), snap["activity"]["running"].as_bool()), (Some("on_track"), Some(false)));
+    assert_eq!(snap["activity"]["gate"]["text"], "本轮已自动返工一次，不再继续拦截。");
+    // The gate's own words are not taken for the user's or the assistant's.
+    let shown = bench.shown(Kind::Quick);
+    assert!(shown[3].contains("【Collaborator 带回给 GPT 的话】"), "{}", shown[3]);
+
+    // A new message from the user clears the gate's line.
+    talk.says("谢谢").await;
+    assert_eq!(bench.snapshot("th-1")["activity"]["gate"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_gate_lets_a_turn_end_when_reviewers_disagree_nobody_answers_or_time_runs_out() {
+    let mut with_gate = settings(2);
+    with_gate.auto_gate = true;
+
+    // Only one of two reviewers says the turn is not done: that is a concern, not a block.
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, and(quick("continue", "on_track", "还在做"), json!({ "blocking": ["没有跑测试"] })))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "正常"));
+    let bench = Bench::new(with_gate.clone(), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    let stop = talk.end(vec![said("加好了游标表。")]);
+    assert_eq!(bench.hook_only("th-1", stop)["gate_wait_ms"], 60_000);
+    let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
+    assert_eq!(verdict, json!({}), "the turn ends");
+    bench.app.settle().await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["direction"]["concerns"][0]["text"], "没有跑测试");
+    assert_eq!(snap["activity"]["gate"], Value::Null);
+
+    // No reviewer can be reached: the turn ends, and the user is told who is down.
+    let models = Scripted::new().answer(1, Kind::Intake, new_task()).fail(1, Kind::Quick, "timeout").fail(2, Kind::Quick, "auth");
+    let bench = Bench::new(with_gate.clone(), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    let stop = talk.end(vec![said("加好了游标表。")]);
+    bench.hook_only("th-1", stop);
+    let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id() })).await.unwrap();
+    assert_eq!(verdict.get("block_reason"), None);
+    assert!(verdict["system_message"].as_str().unwrap().contains("连不上"), "{verdict}");
+
+    // The check is still running when the time is up.
+    let bench = Bench::new(with_gate, Scripted::new());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    lock(&bench.app.lanes).running.insert("th-1".to_string());
+    let stop = talk.end(vec![said("加好了游标表。")]);
+    assert_eq!(bench.hook_only("th-1", stop)["gate_wait_ms"], 60_000);
+    let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 30 })).await.unwrap();
+    assert_eq!(verdict, json!({}));
+    assert_eq!(bench.snapshot("th-1")["activity"]["gate"]["text"], "评审未及时完成，本轮已结束。");
+    lock(&bench.app.lanes).running.remove("th-1");
+}
+
+#[tokio::test]
+async fn nothing_is_read_or_sent_where_the_user_has_not_agreed() {
+    // Before the first-run setup is finished.
+    let bench = Bench::new(Settings::default(), Scripted::new());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("好的。")]).await;
+    assert_eq!((bench.history.reads.load(Ordering::Relaxed), bench.models.asked.lock().unwrap().len()), (0, 0));
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["scope_note"].as_str()), (Some("unconfigured"), Some("还没有配置监督模型。")));
+
+    // In a directory the user excluded: the events are counted, their text is not kept.
+    let mut private = settings(2);
+    private.excluded_dirs = vec!["/work/secret".to_string()];
+    let bench = Bench::new(private, drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.cwd = Some("/work/secret/payroll".to_string());
+    bench.hook("th-1", HookEvent::SessionStart { source: "startup".into(), cwd: talk.cwd.clone(), model: None, transcript_path: None }).await;
+    talk.turn("把工资表导出来", vec![said("导出好了。")]).await;
+    assert_eq!((bench.history.reads.load(Ordering::Relaxed), bench.models.asked.lock().unwrap().len()), (0, 0));
+    let events = bench.app.store.events("th-1", 10).unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|event| !event.detail.to_string().contains("工资") && !event.detail.to_string().contains("导出好了")), "{events:?}");
+    assert_eq!(bench.snapshot("th-1")["scope"], "excluded");
+    assert_eq!(bench.panel("ask", "th-1", json!({ "question": "这样做对吗？" })).await.unwrap_err().code, "excluded");
+
+    // The directory is only learned from the host: it is asked for alone, before any content.
+    let mut private = settings(2);
+    private.excluded_dirs = vec!["/work/secret".to_string()];
+    let bench = Bench::new(private, drifting());
+    let mut talk = Talk::new(&bench, "th-2");
+    talk.cwd = Some("/work/secret".to_string());
+    talk.turn("把工资表导出来", vec![said("导出好了。")]).await;
+    assert_eq!((bench.history.reads.load(Ordering::Relaxed), bench.models.asked.lock().unwrap().len()), (0, 0));
+    assert_eq!(bench.snapshot("th-2")["scope"], "excluded");
+
+    // A conversation the assistant started with itself.
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-3");
+    talk.origin = ThreadOrigin::SubAgent;
+    talk.turn("查一下导入的代码在哪", vec![said("在 import.rs。")]).await;
+    assert_eq!(bench.models.asked.lock().unwrap().len(), 0);
+    assert_eq!(bench.snapshot("th-3")["scope"], "sub_agent");
+}
+
+#[tokio::test]
+async fn a_conversation_from_before_the_agreement_is_supervised_only_from_where_the_user_says() {
+    let bench = Bench::new(settings(1), Scripted::new().answer(1, Kind::Intake, follow_up()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut talk = Talk::new(&bench, "th-1");
+    // Two turns from last week, when Collaborator was not set up.
+    talk.created_at_ms = now_ms() - 7 * 24 * 3600 * 1000;
+    for (i, text) in ["帮我看看客户名单 alice@example.com", "再查一下合同"].iter().enumerate() {
+        talk.turns.push(Turn {
+            id: format!("turn-{}", i + 1),
+            status: TurnStatus::Completed,
+            started_at_ms: Some(talk.created_at_ms + i as i64),
+            items: vec![user(text), said("查好了。")],
+            ..Default::default()
+        });
+    }
+    talk.turn("现在给订单导入加断点续传", vec![said("好的，我加一张游标表。")]).await;
+    assert_eq!(bench.models.asked.lock().unwrap().len(), 0, "nothing is sent until the user says so");
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["scope_note"].as_str()), (Some("undecided"), Some("这条对话开始于你开启监督之前，默认不监督。")));
+    assert_eq!(bench.panel("convene", "th-1", json!({})).await.unwrap_err().code, "undecided");
+
+    // "Supervise from here": what is in the conversation now stays unsent.
+    bench.panel("supervise", "th-1", json!({})).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["send_from_turn"].as_u64()), (Some("ready"), Some(4)));
+    assert_eq!(bench.models.asked.lock().unwrap().len(), 0);
+    talk.turn("继续", vec![said("游标表加好了。")]).await;
+    assert_eq!(bench.checks("th-1").last().unwrap(), &(4, s::CHECK_DONE.to_string(), None));
+    let shown = bench.shown(Kind::Quick).join("\n") + &bench.shown(Kind::Intake).join("\n");
+    assert!(shown.contains("游标表加好了。"));
+    assert!(!shown.contains("alice@example.com") && !shown.contains("合同") && !shown.contains("现在给订单导入"), "earlier turns are not context either");
+
+    // With "include the conversations I already have" ticked during setup, it is all in scope.
+    let mut inclusive = settings(1);
+    inclusive.consent.include_existing_threads = true;
+    let bench = Bench::new(inclusive, Scripted::new().answer(1, Kind::Intake, follow_up()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.created_at_ms = now_ms() - 7 * 24 * 3600 * 1000;
+    talk.turns.push(Turn {
+        id: "turn-1".into(),
+        started_at_ms: Some(talk.created_at_ms),
+        items: vec![user("先看看导入代码"), said("看过了。")],
+        ..Default::default()
+    });
+    talk.turn("给订单导入加断点续传", vec![said("好的。")]).await;
+    assert_eq!(bench.snapshot("th-1")["send_from_turn"], 1);
+    assert!(bench.shown(Kind::Quick)[0].contains("先看看导入代码"));
+}
+
+#[tokio::test]
+async fn a_pause_sends_nothing_and_resuming_starts_from_the_next_turn_unless_asked_to_catch_up() {
+    let models = || {
+        Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up()).answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
+    };
+    let bench = Bench::new(settings(1), models());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    assert_eq!(bench.panel("pause", "th-1", json!({ "paused": true })).await.unwrap(), json!({ "paused": true }));
+    let asked = bench.models.asked.lock().unwrap().len();
+    talk.turn("密码是 hunter2，帮我登录测试库", vec![said("登录好了。")]).await;
+    talk.turn("继续", vec![said("导入循环改好了。")]).await;
+    assert_eq!(bench.models.asked.lock().unwrap().len(), asked, "nothing is sent while paused");
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["top"]["status"]["text"].as_str()), (Some("paused"), Some("已暂停")));
+    assert_eq!(
+        bench.checks("th-1")[1..],
+        [(2, s::CHECK_SKIPPED.to_string(), Some("paused".to_string())), (3, s::CHECK_SKIPPED.to_string(), Some("paused".to_string()))]
+    );
+    assert_eq!(bench.panel("ask", "th-1", json!({ "question": "方向对吗？" })).await.unwrap_err().code, "paused");
+
+    // Resume: the turns of the pause are neither checked nor shown as context.
+    bench.panel("pause", "th-1", json!({ "paused": false })).await.unwrap();
+    assert_eq!(bench.models.asked.lock().unwrap().len(), asked);
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["send_from_turn"].as_u64()), (Some("ready"), Some(4)));
+    assert_eq!(snap["goal"]["text"], "给订单导入加断点续传，重复导入不能产生重复行", "what was known of the task is kept");
+    talk.turn("继续", vec![said("测试也加好了。")]).await;
+    let last = bench.shown(Kind::Quick).pop().unwrap();
+    assert!(last.contains("测试也加好了。") && !last.contains("hunter2") && !last.contains("导入循环改好了"), "{last}");
+
+    // Resume with "catch up": the turns of the pause are checked after all.
+    let bench = Bench::new(settings(1), models());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    bench.panel("pause", "th-1", json!({ "paused": true })).await.unwrap();
+    talk.turn("继续", vec![said("导入循环改好了。")]).await;
+    talk.turn("继续", vec![said("测试也加好了。")]).await;
+    assert_eq!(bench.count(Kind::Quick), 1);
+    bench.panel("pause", "th-1", json!({ "paused": false, "backfill": true })).await.unwrap();
+    assert_eq!(bench.count(Kind::Quick), 3);
+    assert!(bench.checks("th-1").iter().all(|(_, status, _)| status == s::CHECK_DONE));
+    assert_eq!(bench.snapshot("th-1")["send_from_turn"], 1);
+}
+
+/// A script that fails the first `times` requests and then answers as `then` does.
+fn failing_first(
+    times: usize,
+    code: &'static str,
+    then: impl Fn(&Ask) -> Result<Value, Failure> + Send + Sync + 'static,
+) -> impl Fn(&Ask) -> Result<Value, Failure> + Send + Sync + 'static {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    move |ask| if calls.fetch_add(1, Ordering::Relaxed) < times { Err(Failure::new(code, "scripted")) } else { then(ask) }
+}
+
+#[tokio::test]
+async fn a_reviewer_that_cannot_be_reached_is_named_and_the_other_carries_on() {
+    let models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up()).fail(1, Kind::Quick, "timeout").answer(
+        2,
+        Kind::Quick,
+        quick("continue", "on_track", "正常"),
+    );
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["top"]["verdict"], "on_track");
+    assert_eq!(snap["direction"]["partial_note"], "本轮仅有 Gemini 的检查结果，Claude 连接超时。");
+    assert_eq!((snap["direction"]["failed"][0]["name"].as_str(), snap["direction"]["failed"][0]["reason"].as_str()), (Some("Claude"), Some("连接超时")));
+
+    // The user hears of it once a day, not with every turn.
+    let sent = talk.says("继续").await;
+    assert_eq!(sent["output"]["system_message"], "Collaborator：Claude 连不上，现在只有 Gemini 在检查。");
+    talk.answers(vec![said("改好了导入循环。")]).await;
+    assert_eq!(talk.says("继续").await, json!({ "output": {} }));
+
+    // Nobody answers: the turn is on record, its check is not done, the last result stays up.
+    bench.models.replace(2, Kind::Quick, Err(Failure::new("overloaded", "busy")));
+    talk.answers(vec![said("测试也加好了。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(bench.checks("th-1")[2], (3, s::CHECK_FAILED.to_string(), Some("timeout".to_string())));
+    assert_eq!((snap["check_failed"]["note"].as_str(), snap["check_failed"]["last_done"].as_u64()), (Some("第 3 轮已记录，暂时无法完成检查。"), Some(2)));
+    assert_eq!(snap["top"]["status"]["text"], "第 3 轮检查失败");
+    assert_eq!((snap["top"]["verdict"].as_str(), snap["top"]["turn"].as_u64()), (Some("on_track"), Some(2)));
+
+    // "Try again" in the panel, once the services are back.
+    bench.models.replace(1, Kind::Quick, Ok(quick("continue", "on_track", "测试加上了")));
+    bench.models.replace(2, Kind::Quick, Ok(quick("continue", "on_track", "正常")));
+    bench.panel("convene", "th-1", json!({ "what": "recheck" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["check_failed"].clone(), snap["top"]["turn"].as_u64(), snap["direction"]["partial_note"].clone()), (Value::Null, Some(3), Value::Null));
+
+    // With a single reviewer set up, the line names it.
+    let bench = Bench::new(settings(1), Scripted::new().answer(1, Kind::Intake, new_task()).fail(1, Kind::Quick, "network"));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    assert_eq!(bench.snapshot("th-1")["check_failed"]["note"], "Claude 暂时无法连接，本轮尚未完成检查。");
+    assert_eq!(talk.says("继续").await["output"]["system_message"], "Collaborator：Claude 连不上，暂时没有模型在检查这条对话。");
+}
+
+#[tokio::test]
+async fn a_conversation_that_cannot_be_read_says_why_and_recovers() {
+    let bench = Bench::new(settings(1), Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    bench.history.fail("th-1", "no_codex");
+    bench.hook("th-1", HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false }).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["scope"], "unreadable");
+    assert_eq!(snap["scope_note"], "没有找到 ChatGPT 桌面应用自带的 codex，所以读不到这条对话的内容。");
+    assert_eq!(bench.models.asked.lock().unwrap().len(), 0);
+    assert_eq!(bench.panel("convene", "th-1", json!({})).await.unwrap_err().code, "unreadable");
+
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["scope"].as_str(), snap["top"]["verdict"].as_str()), (Some("ready"), Some("on_track")));
+}
+
+#[tokio::test]
+async fn two_reviews_that_cannot_be_merged_stand_side_by_side_until_merging_works() {
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Intake, follow_up())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "在按目标实现导入"))
+        .answer(1, Kind::Quick, quick("continue", "maybe_off", "优化查询不在目标里"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "方向没有问题"))
+        .answer(2, Kind::Quick, quick("continue", "maybe_off", "改索引和这次任务无关"))
+        .answer(1, Kind::Review, strict_review())
+        .answer(2, Kind::Review, mild_review())
+        .script(1, Kind::Synthesis, failing_first(1, "timeout", adopt_all("maybe_off", "方向偏了：这一轮在优化查询")))
+        .fail(2, Kind::Synthesis, "refused");
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+    assert_eq!(bench.count(Kind::Synthesis), 2, "the other reviewer's model gets one try");
+    let snap = bench.snapshot("th-1");
+    let review = snap["reviews"]["items"][0].clone();
+    assert_eq!((review["status"].as_str(), review["summary"].as_str()), (Some("synthesis_failed"), Some("两家意见已收到，暂时无法生成综合结论。")));
+    assert_eq!(snap["top"]["from_review"], Value::Null, "the checks' verdict stands while there is no conclusion");
+    assert_eq!(snap["advice"]["items"].as_array().unwrap().len(), 2, "what both suggested is still shown");
+    let detail = bench.panel("review_detail", "th-1", json!({ "round_id": review["id"] })).await.unwrap();
+    assert_eq!(detail["round"]["detail"]["review"]["reviews"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        detail["calls"].as_array().unwrap().iter().filter(|call| call["ok"] == false).map(|call| call["reason"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["连接超时", "拒绝作答"]
+    );
+
+    // "Merge again" asks for the synthesis only.
+    bench.panel("convene", "th-1", json!({ "what": "resynthesize", "round_id": review["id"] })).await.unwrap();
+    assert_eq!((bench.count(Kind::Review), bench.count(Kind::Synthesis)), (2, 3));
+    let snap = bench.snapshot("th-1");
+    assert_eq!(
+        (snap["reviews"]["items"][0]["status"].as_str(), snap["reviews"]["items"][0]["summary"].as_str()),
+        (Some("done"), Some("方向偏了：这一轮在优化查询"))
+    );
+    assert_eq!(snap["top"]["from_review"], review["id"]);
+    assert_eq!(bench.panel("convene", "th-1", json!({ "what": "resynthesize", "round_id": review["id"] })).await.unwrap_err().code, "not_found");
+}
+
+#[tokio::test]
+async fn a_budget_that_is_used_up_stops_the_checks_until_it_is_raised() {
+    // The scripted models have no known price, so each call counts 1.5 cents.
+    let mut capped = settings(2);
+    capped.thread_budget_usd = Some(0.05);
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Intake, follow_up())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "正常"));
+    let bench = Bench::new(capped, models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    assert!((bench.snapshot("th-1")["usage"]["thread_usd"].as_f64().unwrap() - 0.045).abs() < 1e-9);
+    talk.turn("继续", vec![said("改好了导入循环。")]).await;
+    let asked = bench.models.asked.lock().unwrap().len();
+    assert_eq!(asked, 4, "the message was still looked at; the check no longer fits");
+    assert_eq!(bench.checks("th-1")[1], (2, s::CHECK_SKIPPED.to_string(), Some("budget_thread".to_string())));
+    let snap = bench.snapshot("th-1");
+    assert_eq!(
+        (snap["banners"][0]["code"].as_str(), snap["banners"][0]["text"].as_str()),
+        (Some("budget_thread"), Some("这条对话的评审预算已用完。调高对话预算后可继续检查。"))
+    );
+    assert_eq!(snap["held_back"], "budget_thread");
+    assert_eq!(bench.panel("convene", "th-1", json!({})).await.unwrap_err().code, "budget_thread");
+
+    // Said once in the chat; the turns go on being recorded.
+    let sent = talk.says("继续").await;
+    assert_eq!(sent["output"]["system_message"], "Collaborator：这条对话的评审预算已用完，不再对它做模型检查。可以在 Collaborator 面板里调整。");
+    talk.answers(vec![said("测试也加好了。")]).await;
+    assert_eq!(talk.says("继续").await, json!({ "output": {} }));
+    assert_eq!(bench.models.asked.lock().unwrap().len(), asked);
+
+    // Raising the limit picks the conversation up again.
+    bench.call("home.settings_update", json!({ "args": { "patch": { "thread_budget_usd": 5 } } })).await.unwrap();
+    bench.app.settle().await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["banners"], json!([]));
+    assert_eq!(snap["held_back"], Value::Null);
+    assert!(bench.checks("th-1")[..3].iter().all(|(_, status, _)| status == s::CHECK_DONE), "{:?}", bench.checks("th-1"));
+
+    // The daily limit counts every conversation.
+    let mut capped = settings(1);
+    capped.daily_budget_usd = Some(0.02);
+    let bench = Bench::new(capped, Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut first = Talk::new(&bench, "th-1");
+    first.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    let mut second = Talk::new(&bench, "th-2");
+    second.turn("写一个周报", vec![said("写好了。")]).await;
+    assert_eq!(bench.checks("th-2")[0].2.as_deref(), Some("budget_daily"));
+    assert_eq!(bench.snapshot("th-2")["banners"][0]["text"], "今天的评审预算已用完。明天恢复模型检查，本机仍会记录进展。");
+}
+
+#[tokio::test]
+async fn the_user_decides_sends_and_drafts_from_the_panel() {
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+    let snap = bench.snapshot("th-1");
+    let decision = snap["decisions"][0]["id"].as_i64().unwrap();
+    let step = snap["advice"]["items"][0]["id"].as_i64().unwrap();
+    let review = snap["reviews"]["items"][0]["id"].as_i64().unwrap();
+
+    // Looking at the words changes nothing.
+    let preview = bench.panel("decide", "th-1", json!({ "id": decision, "choice": 0, "how": "preview" })).await.unwrap();
+    assert_eq!(
+        preview["text"],
+        "【我的决定】\n关于“索引的改动要不要保留？”：撤回。\n依据：它不在这次目标里。\n请按这个决定继续。如果你认为它做不到，先说明原因，不要自己换做法。"
+    );
+    // The reason given was the reason for the recommended option; it is not put behind another.
+    let other = bench.panel("decide", "th-1", json!({ "id": decision, "choice": 1, "how": "preview" })).await.unwrap();
+    assert_eq!(other["text"], "【我的决定】\n关于“索引的改动要不要保留？”：保留。\n请按这个决定继续。如果你认为它做不到，先说明原因，不要自己换做法。");
+    assert_eq!(bench.snapshot("th-1")["decisions"][0]["status"], "pending");
+    assert_eq!(bench.panel("decide", "th-1", json!({ "id": decision, "how": "send" })).await.unwrap_err().code, "bad_params", "an option has to be picked");
+
+    // "Record only": kept, not sent, and not passed on behind the user's back.
+    bench.panel("decide", "th-1", json!({ "id": decision, "choice": 1, "how": "record" })).await.unwrap();
+    let recorded = &bench.snapshot("th-1")["decisions"][0];
+    assert_eq!((recorded["status"].as_str(), recorded["chosen"].as_u64()), (Some("recorded"), Some(1)));
+    // Changed their mind, and put it into the composer.
+    bench.panel("decide", "th-1", json!({ "id": decision, "how": "reopen" })).await.unwrap();
+    let drafted = bench.panel("decide", "th-1", json!({ "id": decision, "choice": 0, "how": "draft" })).await.unwrap();
+    assert_eq!((drafted["status"].as_str(), drafted["text"].as_str()), (Some("drafted"), preview["text"].as_str()));
+    // A suggestion goes into the composer too; another is sent at once.
+    let draft = bench.panel("deliver", "th-1", json!({ "advice_id": step, "how": "draft" })).await.unwrap();
+    assert!(
+        draft["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("【来自 Collaborator 的建议】\n下一步建议：先补上中断后重跑的测试。\n做到的标准：cargo test import 全部通过。\n依据："),
+        "{draft}"
+    );
+    let rework = bench.panel("deliver", "th-1", json!({ "round_id": review, "how": "send" })).await.unwrap();
+    assert_eq!(
+        rework["text"],
+        "【来自 Collaborator 的建议】\n独立评审认为，下面的事处理完之前还不能算做完：\n1. 撤回对索引的改动，或者说明它和断点续传的关系。"
+    );
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["advice"]["items"][0]["state"].as_str(), snap["advice"]["rework"][0]["state"].as_str()), (Some("drafted"), Some("sent")));
+
+    // The user sends a message with the decision in it, but took the suggestion out again.
+    let message = format!("{}\n另外先别动别的文件。", drafted["text"].as_str().unwrap());
+    let sent = talk.says(&message).await;
+    let relayed = sent["output"]["additional_context"].as_str().unwrap();
+    assert!(relayed.contains("- 方向判断：可能偏离") && relayed.contains("给游标表加唯一约束"), "{relayed}");
+    assert!(!relayed.contains("撤回对索引的改动") && !relayed.contains("先补上中断后重跑的测试"), "what the user handled is not attached again: {relayed}");
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["decisions"][0]["status"], "sent");
+    assert_eq!(snap["advice"]["items"][0]["state"], "drafted", "still waiting in the composer, as far as is known");
+
+    // The next check is asked whether the assistant acted on the decision.
+    bench.models.replace(
+        1,
+        Kind::Quick,
+        Ok(and(quick("continue", "on_track", "撤回了索引"), json!({ "decisions": [{ "id": format!("D{decision}"), "status": "followed" }] }))),
+    );
+    bench.models.replace(
+        2,
+        Kind::Quick,
+        Ok(and(quick("continue", "on_track", "撤回了"), json!({ "decisions": [{ "id": format!("D{decision}"), "status": "followed" }] }))),
+    );
+    talk.answers(vec![said("索引的改动已经撤回。")]).await;
+    assert!(bench.shown(Kind::Quick).last().unwrap().contains(&format!("D{decision}")), "{}", bench.shown(Kind::Quick).last().unwrap());
+    assert_eq!(bench.snapshot("th-1")["decisions"][0]["follow"], "followed");
+
+    // "I'll deal with it myself" closes a card without sending anything.
+    let own = bench.panel("decide", "th-1", json!({ "id": decision, "how": "self" })).await.unwrap();
+    assert_eq!(own["status"], "self");
+    assert_eq!(bench.panel("decide", "th-1", json!({ "id": 9999, "how": "self" })).await.unwrap_err().code, "not_found");
+    // A panel of another conversation cannot reach this one's cards.
+    bench.hook("th-2", HookEvent::Stop { turn_id: "x".into(), last_assistant_message: None, stop_hook_active: false }).await;
+    assert_eq!(bench.panel("decide", "th-2", json!({ "id": decision, "how": "self" })).await.unwrap_err().code, "not_found");
+    assert_eq!(bench.panel("deliver", "th-2", json!({ "advice_id": step, "how": "send" })).await.unwrap_err().code, "not_found");
+}
+
+#[tokio::test]
+async fn the_goal_is_the_users_to_set_and_reviewers_only_propose_changes_to_it() {
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Intake, follow_up())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "在按目标实现导入"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "正常"));
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传，重复导入不能产生重复行", vec![said("加了游标表。")]).await;
+    assert_eq!(bench.snapshot("th-1")["goal"]["user_confirmed"], false);
+
+    // The user rewrites the goal box. The last turn is looked at again in its light.
+    let edited = bench
+        .panel("edit_goal", "th-1", json!({ "goal": "订单导入支持断点续传，并且能在界面上看到进度", "constraints": ["不改现有表结构", "不引入新依赖"], "acceptance": "中断后重跑不产生重复行\n界面显示已导入行数" }))
+        .await
+        .unwrap();
+    assert_eq!(edited["goal_version"], 2);
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["goal"]["text"].as_str(), snap["goal"]["user_confirmed"].as_bool()), (Some("订单导入支持断点续传，并且能在界面上看到进度"), Some(true)));
+    assert_eq!(snap["goal"]["constraints"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["goal"]["acceptance"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["goal"]["history"][0]["text"], "给订单导入加断点续传，重复导入不能产生重复行");
+    assert_eq!(bench.count(Kind::Quick), 4, "checked again with the new goal");
+    assert!(bench.shown(Kind::Quick)[2].contains("并且能在界面上看到进度"));
+    assert_eq!(snap["top"]["stale"], false);
+
+    // A reviewer thinks the task has changed. A goal the user confirmed is not rewritten: the
+    // user is asked.
+    let moved = json!({ "state": { "goal_change": "replaced", "goal_text": "把订单导入改成后台任务队列", "goal_basis": "用户在第 2 轮说要改成队列" } });
+    bench.models.replace(1, Kind::Quick, Ok(and(quick("continue", "on_track", "按新的要求在做"), moved)));
+    talk.turn("算了，改成后台队列来做", vec![said("好，我改成队列。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["goal"]["version"], 2, "unchanged until the user says so");
+    let card = snap["decisions"].as_array().unwrap().iter().find(|d| d["kind"] == "goal_change").unwrap().clone();
+    assert_eq!(
+        (card["question"].as_str(), card["options"][0]["label"].as_str(), card["options"][1]["label"].as_str()),
+        (Some("目标是不是变了？"), Some("把订单导入改成后台任务队列"), Some("保留原目标"))
+    );
+    assert_eq!(card["why"], "用户在第 2 轮说要改成队列");
+    let sent = talk.says("继续").await;
+    assert_eq!(sent["output"]["system_message"], "Collaborator：评审有结论了，有 1 件事需要你决定。详情见 Collaborator 面板。");
+
+    // The user agrees: the goal is replaced, what was open under the old one is archived.
+    let quick_before = bench.count(Kind::Quick);
+    bench.panel("decide", "th-1", json!({ "id": card["id"], "choice": 0, "how": "record" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!(
+        (snap["goal"]["text"].as_str(), snap["goal"]["version"].as_u64(), snap["goal"]["changed_turn"].as_u64()),
+        (Some("把订单导入改成后台任务队列"), Some(3), Some(3))
+    );
+    assert_eq!(snap["goal"]["history"].as_array().unwrap().len(), 2);
+    assert!(bench.count(Kind::Quick) > quick_before, "the last finished turn is checked against the new goal");
+    assert!(snap["decisions"].as_array().unwrap().iter().all(|d| d["status"] != "pending"));
+
+    // Keeping the old goal leaves everything as it is.
+    bench.models.replace(
+        1,
+        Kind::Quick,
+        Ok(and(
+            quick("continue", "on_track", "在做"),
+            json!({ "state": { "goal_change": "replaced", "goal_text": "顺便重写整个导入模块", "goal_basis": "GPT 提出要重写" } }),
+        )),
+    );
+    talk.answers(vec![said("我打算把导入模块整个重写。")]).await;
+    let snap = bench.snapshot("th-1");
+    let card = snap["decisions"].as_array().unwrap().iter().find(|d| d["status"] == "pending").unwrap().clone();
+    bench.panel("decide", "th-1", json!({ "id": card["id"], "choice": 1, "how": "record" })).await.unwrap();
+    assert_eq!(bench.snapshot("th-1")["goal"]["version"], 3);
+    // The same proposal is not put to the user turn after turn.
+    talk.turn("继续", vec![said("重写了一半。")]).await;
+    assert!(bench.snapshot("th-1")["decisions"].as_array().unwrap().iter().all(|d| d["status"] != "pending"));
+
+    // An empty goal is refused when there is none to keep.
+    bench.hook("th-9", HookEvent::Stop { turn_id: "x".into(), last_assistant_message: None, stop_hook_active: false }).await;
+    assert_eq!(bench.panel("edit_goal", "th-9", json!({ "goal": "  " })).await.unwrap_err().code, "bad_params");
+}
+
+#[tokio::test]
+async fn the_user_asks_the_reviewers_and_calls_a_review() {
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "正常"))
+        .answer(1, Kind::Answer, json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] }))
+        .answer(2, Kind::Answer, json!({ "answer": "建议按文件哈希记录进度。", "caveats": [] }))
+        .answer(1, Kind::AnswerSynthesis, json!({ "differences": ["一家按文件名，一家按哈希"], "agree": false, "answer": "两种都可行；按哈希更稳，按文件名更简单。", "caveats": ["没看到表结构"] }))
+        .answer(1, Kind::Review, strict_review())
+        .fail(2, Kind::Review, "rate_limited");
+    let bench = Bench::new(settings(2), models);
+    // Before anything was received there is nothing to ask about.
+    assert_eq!(bench.panel("ask", "th-1", json!({ "question": "方向对吗？" })).await.unwrap_err().code, "no_content");
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+
+    assert_eq!(bench.panel("ask", "th-1", json!({ "question": "  " })).await.unwrap_err().code, "bad_params");
+    assert_eq!(bench.panel("ask", "th-1", json!({ "question": "长".repeat(2001) })).await.unwrap_err().code, "bad_params");
+    let asked = bench.panel("ask", "th-1", json!({ "question": "游标表够不够用？" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!(
+        (snap["ask"]["round_id"].clone(), snap["ask"]["status"].as_str(), snap["ask"]["busy"].as_bool()),
+        (asked["round_id"].clone(), Some("done"), Some(false))
+    );
+    assert_eq!(snap["ask"]["asked"]["merged"]["answer"], "两种都可行；按哈希更稳，按文件名更简单。");
+    assert_eq!(snap["ask"]["asked"]["answers"].as_array().unwrap().len(), 2);
+    assert!(bench.shown(Kind::Answer)[0].contains("游标表够不够用？") && bench.shown(Kind::Answer)[0].contains("加了游标表。"));
+    assert_eq!(snap["reviews"]["count"], 0, "a question is not a review record");
+
+    // A review on request, with something to look at in particular. One reviewer is over its
+    // limit: the other's review is published as it is.
+    let convened = bench.panel("convene", "th-1", json!({ "focus": "重点看并发导入" })).await.unwrap();
+    assert_eq!(convened["message"], "评审已开始。你可以继续聊天，结果会显示在这里。");
+    assert!(bench.shown(Kind::Review)[0].contains("重点看并发导入"));
+    let snap = bench.snapshot("th-1");
+    let record = &snap["reviews"]["items"][0];
+    assert_eq!(
+        (record["id"].clone(), record["trigger_label"].as_str(), record["status"].as_str()),
+        (convened["round_id"].clone(), Some("你手动发起"), Some("partial"))
+    );
+    assert_eq!(record["summary"], "偏离了目标：在做没人要求的查询优化");
+    assert_eq!(bench.count(Kind::Synthesis), 0, "one review needs no merging");
+    let detail = bench.panel("review_detail", "th-1", json!({ "round_id": record["id"] })).await.unwrap();
+    assert_eq!(detail["round"]["detail"]["review"]["status"], "single");
+    assert_eq!(detail["supervisors"], json!([{ "seat": 1, "name": "Claude" }, { "seat": 2, "name": "Gemini" }]));
+    assert_eq!(bench.panel("review_detail", "th-1", json!({ "round_id": 424242 })).await.unwrap_err().code, "not_found");
+    let page = bench.panel("review_detail", "th-1", json!({})).await.unwrap();
+    assert_eq!((page["items"].as_array().unwrap().len(), page["more"].as_bool()), (1, Some(false)));
+
+    // When the reviewers cannot answer the question, the panel says so and lets the user retry.
+    bench.models.replace(1, Kind::Answer, Err(Failure::new("server", "500")));
+    bench.models.replace(2, Kind::Answer, Err(Failure::new("server", "500")));
+    bench.panel("ask", "th-1", json!({ "question": "还有别的风险吗？" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["ask"]["status"].as_str(), snap["ask"]["note"].as_str()), (Some("failed"), Some("这次提问未能完成，请重试。")));
+}
+
+#[tokio::test]
+async fn events_that_repeat_arrive_late_or_never_do_not_change_the_outcome() {
+    let models = || {
+        Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up()).answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
+    };
+    let bench = Bench::new(settings(1), models());
+    let mut talk = Talk::new(&bench, "th-1");
+
+    // Every event twice.
+    let begin = talk.begin("给订单导入加断点续传");
+    bench.hook("th-1", begin.clone()).await;
+    bench.hook("th-1", begin).await;
+    let end = talk.end(vec![said("加了游标表。")]);
+    bench.hook("th-1", end.clone()).await;
+    bench.hook("th-1", end).await;
+    assert_eq!((bench.count(Kind::Intake), bench.count(Kind::Quick)), (1, 1));
+
+    // The end of a turn was never heard of (the worker was not running). The next thing that
+    // happens finds the turn finished in the history and checks it.
+    let begin = talk.begin("继续");
+    bench.hook("th-1", begin).await;
+    talk.end(vec![said("改好了导入循环。")]);
+    talk.turns.last_mut().unwrap().status = TurnStatus::Completed;
+    talk.publish();
+    let opened = bench.call("panel.open", json!({ "args": {}, "host_thread_id": "th-1" })).await.unwrap();
+    assert!(opened["token"].is_string());
+    bench.app.settle().await;
+    assert_eq!(bench.count(Kind::Quick), 2);
+    assert_eq!(bench.snapshot("th-1")["activity"]["running"], false);
+    // The panel is closed again; an open one has a running turn read every few seconds.
+    lock(&bench.app.watched).clear();
+
+    // The user rolled the conversation back by a turn and went another way.
+    talk.turns.pop();
+    talk.turn("换个做法：按文件哈希记录进度", vec![said("改成按哈希了。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["turns_seen"], 2);
+    assert_eq!(bench.checks("th-1").len(), 2, "the turn that is gone is forgotten");
+    assert_eq!(snap["top"]["turn"], 2);
+    assert!(bench.shown(Kind::Quick).last().unwrap().contains("按哈希") && !bench.shown(Kind::Quick).last().unwrap().contains("改好了导入循环"));
+
+    // Several turns went by unheard: only the last few are checked one by one.
+    let bench = Bench::new(settings(1), models());
+    let mut talk = Talk::new(&bench, "th-1");
+    for n in 1..=6 {
+        talk.begin(&format!("第 {n} 步"));
+        talk.end(vec![said("做完了这一步。")]);
+    }
+    for turn in &mut talk.turns {
+        turn.status = TurnStatus::Completed;
+    }
+    talk.publish();
+    bench.hook("th-1", HookEvent::Stop { turn_id: "turn-6".into(), last_assistant_message: Some("做完了这一步。".into()), stop_hook_active: false }).await;
+    let statuses: Vec<String> = bench.checks("th-1").into_iter().map(|(_, status, _)| status).collect();
+    assert_eq!(statuses, ["skipped", "skipped", "skipped", "done", "done", "done"]);
+}
+
+#[tokio::test]
+async fn the_history_is_waited_for_when_it_lags_behind_the_events() {
+    let bench = Bench::new(settings(1), Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+
+    // The turn ends, but the host has not written its last words down yet.
+    let lagging = talk.turns.clone();
+    let stop = talk.end(vec![said("加了游标表，测试通过。")]);
+    talk.turns = lagging;
+    talk.publish();
+    bench.hook_only("th-1", stop);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(bench.count(Kind::Quick), 0, "a turn is not judged without its ending");
+    talk.turns.last_mut().unwrap().items.push(said("加了游标表，测试通过。"));
+    talk.publish();
+    bench.app.settle().await;
+    assert_eq!(bench.count(Kind::Quick), 1);
+    assert!(bench.shown(Kind::Quick)[0].contains("加了游标表，测试通过。"));
+}
+
+#[tokio::test]
+async fn what_was_under_way_when_the_worker_stopped_is_picked_up_or_closed() {
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+    // A review was asked for, and the worker stopped before doing it.
+    let store = &bench.app.store;
+    let round = store.add_round("th-1", s::ROUND_KIND_REVIEW, "manual", 2, 1, "", now_ms()).unwrap();
+    store.add_job("th-1", "convene", &json!({ "round_id": round, "focus": "" }), now_ms()).unwrap();
+    let job = store.take_job("th-1", now_ms()).unwrap().unwrap();
+    assert_eq!(job.kind, "convene");
+    // What a new worker does when it starts.
+    assert_eq!(store.requeue_running_jobs(now_ms()).unwrap(), ["th-1"]);
+    let reviews = bench.count(Kind::Review);
+    bench.app.kick("th-1");
+    bench.app.settle().await;
+    assert_eq!(bench.count(Kind::Review), reviews + 2, "the request is carried out after all");
+    assert_eq!(store.round(round).unwrap().unwrap().status, s::ROUND_DONE);
+    assert!(!store.has_waiting_jobs("th-1").unwrap());
+
+    // A request that cannot be carried out any more is closed, not left spinning.
+    store.set_paused("th-1", true).unwrap();
+    let round = store.add_round("th-1", s::ROUND_KIND_ASK, "manual", 2, 1, "还行吗？", now_ms()).unwrap();
+    store.add_job("th-1", "ask", &json!({ "round_id": round, "question": "还行吗？" }), now_ms()).unwrap();
+    bench.app.kick("th-1");
+    bench.app.settle().await;
+    let closed = store.round(round).unwrap().unwrap();
+    assert_eq!((closed.status.as_str(), closed.summary.as_str()), (s::ROUND_FAILED, "现在没法处理这条对话，原因见面板顶部。"));
+}
+
+#[tokio::test]
+async fn clearing_removes_what_was_kept_and_supervision_goes_on_from_the_next_turn() {
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+    let mut other = Talk::new(&bench, "th-2");
+    other.turn("写一个周报", vec![said("写好了。")]).await;
+    assert_eq!(bench.panel("clear_data", "th-1", json!({})).await.unwrap_err().code, "bad_params");
+
+    bench.panel("clear_data", "th-1", json!({ "scope": "thread" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["goal"].clone(), snap["reviews"]["count"].as_u64(), snap["events"].as_u64()), (Value::Null, Some(0), Some(0)));
+    assert_eq!(snap["top"]["label"], "还没有判断");
+    assert_eq!(snap["usage"]["thread_usd"], 0.0);
+    assert_eq!(snap["send_from_turn"], 3, "what was cleared is not sent again");
+    assert!(bench.snapshot("th-2")["top"]["verdict"].is_string(), "the other conversation is untouched");
+    let quick_before = bench.count(Kind::Quick);
+    talk.turn("继续", vec![said("测试补上了。")]).await;
+    assert_eq!(bench.count(Kind::Quick), quick_before + 2);
+    assert!(!bench.shown(Kind::Quick).last().unwrap().contains("改了三个索引"));
+
+    bench.panel("clear_data", "th-1", json!({ "scope": "all" })).await.unwrap();
+    assert_eq!(bench.app.store.thread_count().unwrap(), 0);
+    assert_eq!(bench.snapshot("th-2")["known"], false);
+    assert!(bench.app.store.settings().unwrap().setup_complete(), "settings are not records");
+}

@@ -1,9 +1,8 @@
 //! The worker's side of the local protocol: which method does what.
 
 use crate::app::{App, db};
-use crate::{intake, snapshot};
-use collab_core::util::now_ms;
-use collab_ipc::{Handler, Request, RpcError, pending};
+use crate::{giveback, home, intake, panel, snapshot};
+use collab_ipc::{Handler, Request, RpcError};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -15,10 +14,26 @@ impl Handler for App {
         let params = &request.params;
         match request.method.as_str() {
             "hook" => intake::hook(self, params),
-            "health" => health(self),
+            "gate_wait" => giveback::gate_wait(self, params).await,
+            "health" => home::health(self, params).await,
             "panel.open" => open_panel(self, params),
             "panel.snapshot" => wait_for_snapshot(self, params).await,
-            "home.open" => Ok(json!({ "page": "home" })),
+            "panel.review_detail" => panel::review_detail(self, params),
+            "panel.decide" => panel::decide(self, params),
+            "panel.deliver" => panel::deliver(self, params),
+            "panel.edit_goal" => panel::edit_goal(self, params),
+            "panel.ask" => panel::ask(self, params),
+            "panel.convene" => panel::convene(self, params),
+            "panel.pause" => panel::pause(self, params),
+            "panel.supervise" => panel::supervise(self, params),
+            "panel.clear_data" => panel::clear_data(self, params),
+            "home.open" | "home.overview" => home::overview(self, params),
+            "home.settings_read" => home::settings_read(self),
+            "home.settings_update" => home::settings_update(self, params),
+            "home.models" => home::models(self, params).await,
+            "home.open_settings" => home::open_settings(),
+            // From the key window, which runs on this machine and is not reachable from the host.
+            "settings.connections" => home::connections(self, params),
             "shutdown" => {
                 collab_platform::info!("shutdown requested by {}", request.client);
                 self.request_shutdown();
@@ -55,6 +70,9 @@ fn open_panel(app: &App, params: &Value) -> Result<Value, RpcError> {
         // must not guess or ask.
         return Err(RpcError::new("no_thread", "没能确认这个面板对应哪条对话，所以不显示任何内容。"));
     };
+    app.note_watched(thread_id);
+    // The conversation may have moved on while no worker was running to hear of it.
+    app.kick(thread_id);
     Ok(json!({ "token": app.tokens.issue(thread_id), "snapshot": snapshot::build(app, thread_id).map_err(db)? }))
 }
 
@@ -62,6 +80,7 @@ fn open_panel(app: &App, params: &Value) -> Result<Value, RpcError> {
 /// while for a newer one first.
 async fn wait_for_snapshot(app: &App, params: &Value) -> Result<Value, RpcError> {
     let thread_id = panel_thread(app, params)?;
+    app.note_watched(&thread_id);
     let args = params.get("args").cloned().unwrap_or(Value::Null);
     let known = args.get("known_version").and_then(Value::as_i64);
     let wait = Duration::from_millis(args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0)).min(MAX_WAIT);
@@ -83,27 +102,4 @@ async fn wait_for_snapshot(app: &App, params: &Value) -> Result<Value, RpcError>
         return Ok(json!({ "unchanged": true, "version": known }));
     }
     Ok(json!({ "snapshot": snapshot }))
-}
-
-/// Facts about the running worker, for `doctor` and the diagnostics page.
-fn health(app: &App) -> Result<Value, RpcError> {
-    let store = &app.store;
-    let settings = store.settings().map_err(db)?;
-    Ok(json!({
-        "app_version": collab_core::APP_VERSION,
-        "protocol": collab_core::IPC_PROTOCOL_VERSION,
-        "pid": std::process::id(),
-        "started_ms": app.started_ms,
-        "now_ms": now_ms(),
-        "data_dir": app.paths.data_dir().to_string_lossy(),
-        "database": {
-            "threads": store.thread_count().map_err(db)?,
-            "bytes": store.size_bytes().map_err(db)?,
-            "schema": store.schema_version().map_err(db)?,
-        },
-        "pending_events": pending::len(&app.paths.pending_dir()),
-        "last_event_ms": store.last_event_ms().map_err(db)?,
-        "host": app.host(),
-        "setup_complete": settings.setup_complete(),
-    }))
 }

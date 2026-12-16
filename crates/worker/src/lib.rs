@@ -6,9 +6,20 @@
 //! and picked up again on the next start.
 
 mod app;
+mod giveback;
+mod history;
+mod home;
 mod intake;
+mod lane;
+mod models;
+mod panel;
+mod publish;
 mod rpc;
+#[cfg(test)]
+mod scenarios;
 mod snapshot;
+mod steps;
+mod sync;
 mod token;
 
 pub use app::{App, HostFacts};
@@ -37,6 +48,8 @@ pub enum Outcome {
 
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(5);
 const RETENTION_EVERY_MS: i64 = 60 * 60 * 1000;
+/// Conversations with an event this recently are looked at when the worker starts.
+const REVISIT_MS: i64 = 6 * 60 * 60 * 1000;
 
 /// Run until asked to stop.
 pub async fn run(options: Options) -> anyhow::Result<Outcome> {
@@ -57,7 +70,6 @@ pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     let abandoned = store.fail_unfinished_rounds(now)?;
     let requeued = store.requeue_running_jobs(now)?;
     let (app, mut shutdown) = App::new(paths, store)?;
-    let app = Arc::new(app);
     collab_platform::info!(
         "worker {} started (pid {}); {abandoned} unfinished rounds closed, {} threads with queued requests",
         collab_core::APP_VERSION,
@@ -66,6 +78,15 @@ pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     );
 
     replay_pending(&app);
+    // Requests that were waiting when the last worker stopped, and conversations that may have
+    // moved on while none was running.
+    let mut revisit = requeued.clone();
+    revisit.extend(app.store.threads_active_since(now - REVISIT_MS).unwrap_or_default().into_iter().take(8));
+    revisit.sort();
+    revisit.dedup();
+    for thread_id in &revisit {
+        app.kick(thread_id);
+    }
     let serving = tokio::spawn(collab_ipc::serve(listener, app.clone(), shutdown.clone()));
     let keeping = tokio::spawn(housekeeping(app.clone(), shutdown.clone()));
 

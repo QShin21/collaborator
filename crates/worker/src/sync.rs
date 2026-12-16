@@ -1,0 +1,387 @@
+//! Bringing a conversation's records up to date with the host's history, and deciding whether
+//! anything of it may be looked at.
+
+use crate::app::App;
+use collab_core::review::Seat;
+use collab_core::settings::Settings;
+use collab_core::transcript::{ThreadOrigin, ThreadSnapshot, Turn, TurnStatus};
+use collab_core::util::now_ms;
+use collab_storage::{ThreadMeta, ThreadRow, s};
+use collab_supervision::deliver::Lang;
+use collab_supervision::render;
+
+/// Whether a conversation is supervised, and if not, why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// No reviewer is set up, or the user has not agreed to send anything.
+    Unconfigured,
+    /// The conversation's directory is one the user excluded. It is not read.
+    Excluded,
+    /// The host coordinates this conversation in the cloud.
+    Cloud,
+    /// A conversation the assistant started with itself.
+    SubAgent,
+    /// It has turns from before the user agreed, and the user has not said to supervise it.
+    Undecided,
+    Paused,
+    /// Its history could not be read.
+    Unreadable,
+    Ready,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Unconfigured => "unconfigured",
+            Scope::Excluded => "excluded",
+            Scope::Cloud => "cloud",
+            Scope::SubAgent => "sub_agent",
+            Scope::Undecided => "undecided",
+            Scope::Paused => "paused",
+            Scope::Unreadable => "unreadable",
+            Scope::Ready => "ready",
+        }
+    }
+}
+
+/// What the stored facts say, without reading anything.
+pub(crate) fn stored_scope(settings: &Settings, thread: &ThreadRow) -> Scope {
+    if !settings.setup_complete() {
+        Scope::Unconfigured
+    } else if thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) {
+        Scope::Excluded
+    } else if thread.extra.cloud {
+        Scope::Cloud
+    } else if thread.origin == ThreadOrigin::SubAgent || thread.parent_thread_id.is_some() {
+        Scope::SubAgent
+    } else if thread.send_from_turn.is_none() && thread.extra.consent_needed {
+        Scope::Undecided
+    } else if thread.paused {
+        Scope::Paused
+    } else if thread.extra.history_error.is_some() {
+        Scope::Unreadable
+    } else {
+        Scope::Ready
+    }
+}
+
+/// Everything a look at a conversation works from.
+pub(crate) struct Ctx {
+    pub settings: Settings,
+    pub thread: ThreadRow,
+    pub snapshot: ThreadSnapshot,
+    /// Reviewers that may be sent content now, in seat order.
+    pub seats: Vec<Seat>,
+    pub names: Vec<(Seat, String)>,
+}
+
+impl Ctx {
+    pub fn thread_id(&self) -> &str {
+        &self.thread.thread_id
+    }
+
+    pub fn send_from(&self) -> u32 {
+        self.thread.send_from_turn.unwrap_or(1).max(1)
+    }
+
+    pub fn name_of(&self, seat: Seat) -> String {
+        name_of(&self.names, seat)
+    }
+
+    /// Read the thread's row again: the panel may have changed it while a model was answering.
+    pub fn refresh(&mut self, app: &App) {
+        if let Ok(Some(thread)) = app.store.thread(&self.thread.thread_id) {
+            self.thread = thread;
+        }
+    }
+
+    pub fn turn(&self, number: u32) -> Option<&Turn> {
+        self.snapshot.turns.get(number.checked_sub(1)? as usize)
+    }
+
+    pub fn turn_count(&self) -> u32 {
+        self.snapshot.turns.len() as u32
+    }
+
+    /// Whether the turn is over. The host's history is not trusted for the newest turn alone:
+    /// read from a second process, a running turn can look interrupted.
+    pub fn finished(&self, number: u32) -> bool {
+        let Some(turn) = self.turn(number) else { return false };
+        if number < self.turn_count() || matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed) {
+            return true;
+        }
+        self.thread.extra.active_turn.as_deref() != Some(turn.id.as_str())
+    }
+}
+
+pub(crate) fn name_of(names: &[(Seat, String)], seat: Seat) -> String {
+    names.iter().find(|(s, _)| *s == seat).map(|(_, name)| name.clone()).unwrap_or_else(|| format!("监督方 {seat}"))
+}
+
+pub(crate) enum Prepared {
+    Ready(Box<Ctx>),
+    /// The history does not show yet what the events announced.
+    Retry,
+    Idle(Scope),
+}
+
+/// Change the thread's facts as they are stored now (an event may have changed them since the
+/// row was read) and take the result into the row.
+fn save_extra(app: &App, thread: &mut ThreadRow, change: impl FnOnce(&mut collab_storage::ThreadExtra)) {
+    match app.store.update_extra(&thread.thread_id, change) {
+        Ok(Some(extra)) => thread.extra = extra,
+        Ok(None) => {}
+        Err(e) => collab_platform::error!("thread facts could not be saved: {e}"),
+    }
+}
+
+fn note_meta(app: &App, thread: &mut ThreadRow, snapshot: &ThreadSnapshot, turns_seen: Option<u32>) {
+    let meta = ThreadMeta {
+        title: snapshot.title.as_deref().filter(|t| !t.trim().is_empty()),
+        cwd: snapshot.cwd.as_deref().filter(|c| !c.is_empty()),
+        origin: snapshot.origin,
+        parent_thread_id: snapshot.parent_thread_id.as_deref(),
+        forked_from: snapshot.forked_from.as_deref(),
+        turns_seen,
+    };
+    if let Err(e) = app.store.set_thread_meta(&thread.thread_id, &meta) {
+        collab_platform::error!("thread facts could not be saved: {e}");
+    }
+    if let Ok(Some(row)) = app.store.thread(&thread.thread_id) {
+        *thread = row;
+    }
+}
+
+/// Bring the thread's records up to date and say whether there is anything to do.
+/// `last_try`: go ahead with what the history has even if it lags behind the events.
+pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepared {
+    let (settings, mut thread) = match (app.store.settings(), app.store.thread(thread_id)) {
+        (Ok(settings), Ok(Some(thread))) => (settings, thread),
+        (Err(e), _) | (_, Err(e)) => {
+            collab_platform::error!("database: {e}");
+            return Prepared::Idle(Scope::Unreadable);
+        }
+        (_, Ok(None)) => return Prepared::Idle(Scope::Unreadable),
+    };
+    let host = app.host();
+    if let scope @ (Scope::Unconfigured | Scope::Excluded | Scope::Cloud | Scope::SubAgent) = stored_scope(&settings, &thread) {
+        return Prepared::Idle(scope);
+    }
+    // The directory decides whether the conversation may be read at all. When no event told it,
+    // ask the host for it alone before asking for any content.
+    if thread.cwd.is_none() && !settings.excluded_dirs.is_empty() {
+        match app.history.meta(&thread, &host).await {
+            Ok(meta) => {
+                note_meta(app, &mut thread, &meta, None);
+                if thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) {
+                    return Prepared::Idle(Scope::Excluded);
+                }
+            }
+            Err(failure) => {
+                collab_platform::warn!("the conversation's directory could not be learned: {} {}", failure.code, failure.message);
+                save_extra(app, &mut thread, |extra| extra.history_error = Some(failure.code.clone()));
+                return if last_try { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
+            }
+        }
+    }
+
+    let mut snapshot = match app.history.read(&thread, &host).await {
+        Ok(snapshot) => snapshot,
+        Err(failure) => {
+            collab_platform::warn!("history could not be read: {} {}", failure.code, failure.message);
+            save_extra(app, &mut thread, |extra| extra.history_error = Some(failure.code.clone()));
+            // A conversation the host has only just opened may not be on record yet.
+            return if last_try || thread.extra.active_turn.is_none() { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
+        }
+    };
+    // What an event announced must have reached the history before anything is sent: a message
+    // another hook stopped never becomes part of the conversation, and a turn is not judged
+    // without its last words.
+    if !last_try && (thread.extra.active_turn.as_deref().is_some_and(|active| snapshot.turn_number(active).is_none()) || lags_behind(app, thread_id, &snapshot))
+    {
+        return Prepared::Retry;
+    }
+    save_extra(app, &mut thread, |extra| extra.history_error = None);
+    settle_newest(app, &thread, &mut snapshot);
+
+    note_meta(app, &mut thread, &snapshot, Some(snapshot.turns.len() as u32));
+    if snapshot.origin == ThreadOrigin::SubAgent || snapshot.parent_thread_id.is_some() {
+        return Prepared::Idle(Scope::SubAgent);
+    }
+    if thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) {
+        // Learned only now. Nothing of what was read is kept.
+        return Prepared::Idle(Scope::Excluded);
+    }
+
+    reconcile(app, &mut thread, &snapshot);
+    if thread.send_from_turn.is_none() && !decide_send_from(app, &settings, &mut thread, &snapshot) {
+        return Prepared::Idle(Scope::Undecided);
+    }
+
+    // What goes back to the assistant is worded in the language the user writes in.
+    let lang = match Lang::of_thread(&snapshot) {
+        Lang::Zh => "zh",
+        Lang::En => "en",
+    };
+    save_extra(app, &mut thread, |extra| extra.lang = Some(lang.to_string()));
+
+    let ctx = Ctx { seats: settings.active_seats().iter().map(|s| s.seat).collect(), names: settings.display_names(), settings, thread, snapshot };
+    if ctx.thread.paused {
+        skip_unchecked(app, &ctx, "paused");
+        return Prepared::Idle(Scope::Paused);
+    }
+    Prepared::Ready(Box::new(ctx))
+}
+
+/// Whether the newest event says a turn ended with words the history does not have yet.
+fn lags_behind(app: &App, thread_id: &str, snapshot: &ThreadSnapshot) -> bool {
+    use collab_core::text::normalize;
+    use collab_core::transcript::Item;
+    let events = app.store.events(thread_id, 1).unwrap_or_default();
+    let Some(stop) = events.last().filter(|event| event.name == "Stop") else { return false };
+    let (Some(turn_id), Some(said)) = (stop.turn_id.as_deref(), stop.detail.get("last_assistant_message").and_then(|v| v.as_str())) else { return false };
+    let wanted: String = normalize(said).chars().take(120).collect();
+    if wanted.is_empty() {
+        return false;
+    }
+    match snapshot.turns.iter().find(|turn| turn.id == turn_id) {
+        Some(turn) => !turn.items.iter().any(|item| matches!(item, Item::AgentMessage { text, .. } if normalize(text).contains(&wanted))),
+        None => true,
+    }
+}
+
+/// Say of the newest turn what is known about it from the events.
+///
+/// The history is read through a second process of the host, and that process reports a turn
+/// which is still running, and one which has only just ended, as interrupted. Left like that, a
+/// reviewer would be told that the user broke off a turn which in fact ran to its end.
+fn settle_newest(app: &App, thread: &ThreadRow, snapshot: &mut ThreadSnapshot) {
+    let Some(turn) = snapshot.turns.last_mut() else { return };
+    if matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed) {
+        return;
+    }
+    if thread.extra.active_turn.as_deref() == Some(turn.id.as_str()) {
+        turn.status = TurnStatus::InProgress;
+        return;
+    }
+    let events = app.store.events(&thread.thread_id, 16).unwrap_or_default();
+    let ended = events.iter().rev().find(|event| event.turn_id.as_deref() == Some(turn.id.as_str()) && matches!(event.name.as_str(), "Stop" | "Interrupt"));
+    match ended.map(|event| event.name.as_str()) {
+        Some("Stop") => turn.status = TurnStatus::Completed,
+        Some(_) => turn.status = TurnStatus::Interrupted,
+        // Nothing was heard of this turn (no worker was running). The history's word stands.
+        None => {}
+    }
+}
+
+/// Make the turn rows say what the history says.
+fn reconcile(app: &App, thread: &mut ThreadRow, snapshot: &ThreadSnapshot) {
+    let active = thread.extra.active_turn.clone();
+    for (i, turn) in snapshot.turns.iter().enumerate() {
+        if let Err(e) = app.store.upsert_turn(&thread.thread_id, &turn.id, i as u32 + 1, turn.status, turn.started_at_ms, turn.completed_at_ms) {
+            collab_platform::error!("a turn could not be recorded: {e}");
+        }
+    }
+    // A conversation that was rolled back has fewer turns than before.
+    let keep: Vec<&str> = snapshot.turns.iter().map(|t| t.id.as_str()).collect();
+    match app.store.drop_turns_except(&thread.thread_id, &keep) {
+        Ok(0) => {}
+        Ok(n) => collab_platform::info!("{n} turns are no longer in the history and were forgotten"),
+        Err(e) => collab_platform::error!("turn records could not be tidied: {e}"),
+    }
+    // The history can know that a turn is over when the event that said so was lost.
+    if let (Some(active), Some(turn)) = (active.as_deref(), snapshot.turns.last())
+        && turn.id == active
+        && matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed)
+    {
+        save_extra(app, thread, |extra| {
+            extra.active_turn = None;
+            extra.active_since_ms = None;
+            extra.now_doing = None;
+        });
+    }
+    let doing = match (thread.extra.active_turn.as_deref(), snapshot.turns.last()) {
+        (Some(active), Some(turn)) if turn.id == active => now_doing(turn),
+        _ => None,
+    };
+    save_extra(app, thread, |extra| extra.now_doing = doing);
+}
+
+/// A few words on what the assistant is doing in a running turn, from the last thing it did.
+fn now_doing(turn: &Turn) -> Option<String> {
+    use collab_core::text::{one_line, truncate_chars};
+    use collab_core::transcript::{ExecStatus, Item};
+    turn.items.iter().rev().find_map(|item| match item {
+        Item::Command { command, status, .. } => {
+            let command = truncate_chars(&one_line(command), 60);
+            Some(if *status == ExecStatus::InProgress { format!("正在运行 {command}") } else { format!("刚运行了 {command}") })
+        }
+        Item::FileChange { paths, .. } => Some(match paths.as_slice() {
+            [] => "正在修改文件".to_string(),
+            [one] => format!("正在修改 {}", truncate_chars(one, 60)),
+            many => format!("正在修改 {} 个文件", many.len()),
+        }),
+        Item::ToolCall { tool, .. } => Some(format!("正在调用工具 {}", truncate_chars(tool, 40))),
+        Item::WebSearch { query, .. } => Some(format!("正在搜索 {}", truncate_chars(&one_line(query), 40))),
+        Item::SubAgent { .. } => Some("正在让子任务处理".to_string()),
+        Item::Plan { .. } => Some("正在制定计划".to_string()),
+        Item::AgentMessage { text, .. } if !text.trim().is_empty() => Some("正在回复".to_string()),
+        _ => None,
+    })
+}
+
+/// Decide from which turn on a newly seen conversation may be sent. False: the user has to say.
+fn decide_send_from(app: &App, settings: &Settings, thread: &mut ThreadRow, snapshot: &ThreadSnapshot) -> bool {
+    let count = snapshot.turns.len() as u32;
+    let from = if thread.extra.from_next_read {
+        Some(count + 1)
+    } else {
+        let agreed = settings.consent.agreed_at_ms.unwrap_or(i64::MAX);
+        let active = thread.extra.active_turn.as_deref();
+        let earlier = snapshot.turns.iter().any(|turn| {
+            // For the running turn, the moment its message was sent is known from the event.
+            let started = if Some(turn.id.as_str()) == active { thread.extra.active_since_ms.or(turn.started_at_ms) } else { turn.started_at_ms };
+            match started {
+                Some(at) => at < agreed,
+                // No time is known for the turn. It counts as from before, unless the whole
+                // conversation is known to have begun after the user agreed.
+                None => snapshot.created_at_ms.is_none_or(|began| began < agreed),
+            }
+        });
+        if !earlier || settings.consent.include_existing_threads { Some(1) } else { None }
+    };
+    match from {
+        Some(from) => {
+            if let Err(e) = app.store.set_send_from_turn(&thread.thread_id, Some(from)) {
+                collab_platform::error!("the sending scope could not be saved: {e}");
+                return false;
+            }
+            thread.send_from_turn = Some(from);
+            save_extra(app, thread, |extra| {
+                extra.from_next_read = false;
+                extra.consent_needed = false;
+            });
+            true
+        }
+        None => {
+            save_extra(app, thread, |extra| extra.consent_needed = true);
+            false
+        }
+    }
+}
+
+/// Mark the finished turns nobody looked at as not to be looked at.
+pub(crate) fn skip_unchecked(app: &App, ctx: &Ctx, why: &str) {
+    let rows = app.store.turns(ctx.thread_id()).unwrap_or_default();
+    for row in rows.iter().filter(|row| matches!(row.check_status.as_str(), s::CHECK_NONE | s::CHECK_RUNNING)) {
+        if !ctx.finished(row.number) {
+            continue;
+        }
+        let fingerprint = ctx.turn(row.number).map(render::fingerprint);
+        if let Err(e) =
+            app.store.set_turn_check(ctx.thread_id(), &row.turn_id, s::CHECK_SKIPPED, Some(why), fingerprint.as_deref(), None, row.goal_version, now_ms())
+        {
+            collab_platform::error!("a turn could not be marked: {e}");
+        }
+    }
+}

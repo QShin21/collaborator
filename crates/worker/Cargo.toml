@@ -21,3 +21,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+collab-supervision = { workspace = true, features = ["testing"] }

@@ -5,7 +5,9 @@
 //! repeated event never changes the outcome.
 
 use crate::app::{App, db};
+use crate::giveback;
 use collab_core::event::{HookEnvelope, HookEvent, HookOutput};
+use collab_core::settings::Settings;
 use collab_core::text::truncate_chars;
 use collab_ipc::RpcError;
 use collab_storage::{Notice, ThreadRow, ThreadSeed};
@@ -24,10 +26,13 @@ pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
     if envelope.is_subagent() {
         return Ok(json!({ "output": HookOutput::default() }));
     }
-    let thread = record(app, &envelope)?;
-    let output = answer(app, &envelope, &thread)?;
+    let settings = app.store.settings().map_err(db)?;
+    let thread = record(app, &settings, &envelope)?;
+    let answer = answer(app, &settings, &envelope, &thread)?;
+    // Everything slow is done by the thread's own task, from what was just written down.
+    app.kick(&envelope.thread_id);
     app.touch();
-    Ok(json!({ "output": output }))
+    Ok(answer)
 }
 
 /// Take in an event that was queued while no worker was running. It is written down like any
@@ -37,13 +42,15 @@ pub fn replay(app: &App, envelope: &HookEnvelope, host: &Value) -> Result<(), Rp
     if envelope.is_subagent() {
         return Ok(());
     }
-    record(app, envelope)?;
+    let settings = app.store.settings().map_err(db)?;
+    record(app, &settings, envelope)?;
+    app.kick(&envelope.thread_id);
     app.touch();
     Ok(())
 }
 
 /// Write an event down and bring the thread's row up to date.
-pub fn record(app: &App, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError> {
+pub fn record(app: &App, settings: &Settings, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError> {
     // An event from the queue can arrive after newer ones. It is kept, but it does not get to
     // turn back the thread's picture of what is running now.
     let known_until = app.store.thread(&envelope.thread_id).map_err(db)?.map(|t| t.last_event_ms);
@@ -62,12 +69,22 @@ pub fn record(app: &App, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError>
     };
     let (mut thread, created) = app.store.touch_thread(&seed).map_err(db)?;
     let delivery = serde_json::to_value(envelope.delivery).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    // A conversation in a directory the user excluded is not read, and what its events carry of
+    // it is not kept either. That the events happened is still recorded.
+    let keep_text = !thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd));
     app.store
-        .add_event(&envelope.thread_id, envelope.event.name(), envelope.event.turn_id(), envelope.received_at_ms, &delivery, &detail(&envelope.event))
+        .add_event(
+            &envelope.thread_id,
+            envelope.event.name(),
+            envelope.event.turn_id(),
+            envelope.received_at_ms,
+            &delivery,
+            &detail(&envelope.event, keep_text),
+        )
         .map_err(db)?;
 
-    let mut extra = thread.extra.clone();
-    match &envelope.event {
+    let at = envelope.received_at_ms;
+    let updated = app.store.update_extra(&envelope.thread_id, |extra| match &envelope.event {
         HookEvent::SessionStart { transcript_path, model, .. } => {
             if transcript_path.is_some() {
                 extra.transcript_path = transcript_path.clone();
@@ -78,18 +95,23 @@ pub fn record(app: &App, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError>
         }
         HookEvent::UserPromptSubmit { turn_id, .. } if !late => {
             extra.active_turn = Some(turn_id.clone()).filter(|t| !t.is_empty());
-            extra.active_since_ms = Some(envelope.received_at_ms);
+            extra.active_since_ms = Some(at);
             extra.now_doing = None;
+            extra.gate_phase = None;
+            extra.gate_since_ms = None;
         }
         HookEvent::Stop { .. } | HookEvent::Interrupt { .. } if !late => {
             extra.active_turn = None;
             extra.active_since_ms = None;
             extra.now_doing = None;
+            if matches!(envelope.event, HookEvent::Interrupt { .. }) {
+                extra.gate_phase = None;
+                extra.gate_since_ms = None;
+            }
         }
         _ => {}
-    }
-    if extra != thread.extra {
-        app.store.save_extra(&envelope.thread_id, &extra).map_err(db)?;
+    });
+    if let Some(extra) = updated.map_err(db)? {
         thread.extra = extra;
     }
     if created {
@@ -98,14 +120,16 @@ pub fn record(app: &App, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError>
     Ok(thread)
 }
 
-fn detail(event: &HookEvent) -> Value {
+fn detail(event: &HookEvent, keep_text: bool) -> Value {
     match event {
         HookEvent::SessionStart { source, cwd, model, transcript_path } => {
             json!({ "source": source, "cwd": cwd, "model": model, "transcript_path": transcript_path })
         }
-        HookEvent::UserPromptSubmit { prompt, .. } => json!({ "prompt": truncate_chars(prompt, MAX_EVENT_TEXT), "chars": prompt.chars().count() }),
+        HookEvent::UserPromptSubmit { prompt, .. } => {
+            json!({ "prompt": keep_text.then(|| truncate_chars(prompt, MAX_EVENT_TEXT)), "chars": prompt.chars().count() })
+        }
         HookEvent::Stop { last_assistant_message, stop_hook_active, .. } => json!({
-            "last_assistant_message": last_assistant_message.as_deref().map(|m| truncate_chars(m, MAX_EVENT_TEXT)),
+            "last_assistant_message": last_assistant_message.as_deref().filter(|_| keep_text).map(|m| truncate_chars(m, MAX_EVENT_TEXT)),
             "stop_hook_active": stop_hook_active,
         }),
         HookEvent::Interrupt { .. } => json!({}),
@@ -115,13 +139,26 @@ fn detail(event: &HookEvent) -> Value {
 
 /// What the host is told in return. Lines for the chat are only given on the two events where
 /// the user is looking at the conversation: sending a message and the end of a turn.
-fn answer(app: &App, envelope: &HookEnvelope, _thread: &ThreadRow) -> Result<HookOutput, RpcError> {
+fn answer(app: &App, settings: &Settings, envelope: &HookEnvelope, thread: &ThreadRow) -> Result<Value, RpcError> {
     let mut output = HookOutput::default();
+    match &envelope.event {
+        HookEvent::UserPromptSubmit { prompt, .. } => {
+            giveback::settle_drafts(app, &thread.thread_id, prompt, envelope.received_at_ms);
+            output.additional_context = giveback::relay(app, settings, thread, envelope.received_at_ms);
+        }
+        HookEvent::Stop { turn_id, stop_hook_active, .. }
+            if giveback::gate_wanted(app, settings, thread, turn_id, *stop_hook_active, envelope.received_at_ms) =>
+        {
+            // The caller comes back with `gate_wait`; the lines for the chat are given then.
+            return Ok(json!({ "output": output, "gate_wait_ms": giveback::GATE_WAIT_MS }));
+        }
+        _ => {}
+    }
     if matches!(envelope.event, HookEvent::UserPromptSubmit { .. } | HookEvent::Stop { .. }) {
         let notices = app.store.take_notices(&envelope.thread_id, envelope.received_at_ms).map_err(db)?;
         output.system_message = merge_notices(&notices);
     }
-    Ok(output)
+    Ok(json!({ "output": output }))
 }
 
 /// One thing to mention is shown as written. Several at the same moment become one line built
@@ -144,7 +181,7 @@ mod tests {
     use collab_platform::Paths;
     use collab_storage::Store;
 
-    fn app() -> (App, tempfile::TempDir) {
+    fn app() -> (std::sync::Arc<App>, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let (app, _rx) = App::new(Paths::at(tmp.path()), Store::open_in_memory().unwrap()).unwrap();
         (app, tmp)
@@ -156,8 +193,8 @@ mod tests {
         json!({ "envelope": envelope, "host": { "codex_path": "/opt/codex", "codex_home": "/home/u/.codex", "client_version": "0.178.0" } })
     }
 
-    #[test]
-    fn events_register_the_thread_and_follow_the_running_turn() {
+    #[tokio::test]
+    async fn events_register_the_thread_and_follow_the_running_turn() {
         let (app, _tmp) = app();
         let start = HookEvent::SessionStart {
             source: "startup".into(),
@@ -185,8 +222,8 @@ mod tests {
         assert_eq!(app.host().codex_path.as_deref(), Some("/opt/codex"));
     }
 
-    #[test]
-    fn a_late_event_from_the_queue_is_kept_without_turning_the_thread_back() {
+    #[tokio::test]
+    async fn a_late_event_from_the_queue_is_kept_without_turning_the_thread_back() {
         let (app, _tmp) = app();
         let notice = Notice::new("Collaborator：有 1 件事需要你决定。详情见 Collaborator 面板。", "有 1 件事需要你决定");
         app.store.add_notice("th-1", "decision:1", &notice, 1).unwrap();
@@ -206,8 +243,8 @@ mod tests {
         assert_eq!(app.host().codex_path.as_deref(), Some("/opt/codex"), "an empty host record does not erase what is known");
     }
 
-    #[test]
-    fn events_of_sub_agents_are_not_collected() {
+    #[tokio::test]
+    async fn events_of_sub_agents_are_not_collected() {
         let (app, _tmp) = app();
         hook(&app, &params("parent", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "分头去查".into() })).unwrap();
         // Over the MCP hook the sub-agent has its own thread id but its parent's session id.
@@ -231,8 +268,8 @@ mod tests {
         assert_eq!(app.store.thread("parent").unwrap().unwrap().extra.active_turn.as_deref(), Some("t1"));
     }
 
-    #[test]
-    fn two_threads_never_share_rows() {
+    #[tokio::test]
+    async fn two_threads_never_share_rows() {
         let (app, _tmp) = app();
         hook(&app, &params("th-a", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "甲".into() })).unwrap();
         hook(&app, &params("th-b", 2, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "乙".into() })).unwrap();
@@ -243,8 +280,8 @@ mod tests {
         assert!(app.store.thread("th-b").unwrap().unwrap().extra.active_turn.is_some());
     }
 
-    #[test]
-    fn queued_lines_are_shown_once_and_only_when_the_user_is_looking() {
+    #[tokio::test]
+    async fn queued_lines_are_shown_once_and_only_when_the_user_is_looking() {
         let (app, _tmp) = app();
         let notice = Notice::new("Collaborator：Claude 认为方向可能偏离：优化查询不在目标里。详情见 Collaborator 面板。", "方向可能偏离");
         app.store.add_notice("th-1", "direction:3", &notice, 1).unwrap();
@@ -265,8 +302,8 @@ mod tests {
         assert_eq!(merge_notices(&[direction, decide]).unwrap(), "Collaborator：方向可能偏离；有 1 件事需要你决定。详情见 Collaborator 面板。");
     }
 
-    #[test]
-    fn a_malformed_event_is_refused() {
+    #[tokio::test]
+    async fn a_malformed_event_is_refused() {
         let (app, _tmp) = app();
         let err = hook(&app, &json!({ "envelope": { "thread_id": "x" } })).unwrap_err();
         assert_eq!(err.code, "bad_params");
