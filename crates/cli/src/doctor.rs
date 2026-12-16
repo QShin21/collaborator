@@ -244,8 +244,8 @@ fn worker_line(facts: &Facts, now: i64, problems: &mut Problems) -> String {
 fn database_line(db: &Value) -> String {
     const MB: u64 = 1024 * 1024;
     let (Some(threads), Some(bytes)) = (db["threads"].as_u64(), db["bytes"].as_u64()) else { return UNKNOWN.into() };
-    let size = if bytes < MB { "不到 1 MB".to_string() } else { format!("{} MB", bytes.saturating_add(MB / 2) / MB) };
-    format!("正常（{threads} 条对话，占用 {size}）")
+    let usage = if bytes < MB { "占用不到 1 MB".to_string() } else { format!("占用 {} MB", bytes.saturating_add(MB / 2) / MB) };
+    format!("正常（{threads} 条对话，{usage}）")
 }
 
 fn supervisors_line(health: &Value, problems: &mut Problems) -> String {
@@ -407,7 +407,8 @@ codex         已找到 0.178.0（C:\Users\me\AppData\Local\Programs\ChatGPT\res
         let (mut facts, now) = healthy();
         facts.worker = Worker::Running { started: false, health: json!({"last_event_ms":i64::MIN,"database":[]}) };
         assert!(report(&facts, now).0.contains("运行中（已运行 未知）\n数据库        未知\n监督方        未知\n最近一次事件  未知"));
-        assert_eq!(database_line(&json!({"threads":0,"bytes":1048575})), "正常（0 条对话，占用 不到 1 MB）");
+        assert_eq!(database_line(&json!({"threads":0,"bytes":1048575})), "正常（0 条对话，占用不到 1 MB）");
+        assert_eq!(database_line(&json!({"threads":1,"bytes":1048576})), "正常（1 条对话，占用 1 MB）");
         assert_eq!(database_line(&json!({"threads":2,"bytes":1572864})), "正常（2 条对话，占用 2 MB）");
         let yesterday = now - 86_400_000;
         assert_eq!(event_line(&json!({"last_event_ms":yesterday}), now), format!("{}（1 天前）", time::local_datetime(yesterday)));

@@ -1,5 +1,7 @@
 //! The view borrows the draft. Only an explicit test or save can take a copy of a key.
 
+use collab_core::settings::host_of;
+use collab_ipc::IpcError;
 use collab_providers::{Connection, Provider, ProviderError, ProviderKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,8 +30,9 @@ impl Drop for Secret {
 }
 
 pub trait Backend {
-    async fn read(&self) -> Result<Value, String>;
+    async fn read(&self) -> Result<Value, IpcError>;
     async fn test(&self, request: Test) -> Result<usize, String>;
+    fn get_key(&self, seat: u8) -> Result<Option<Secret>, String>;
     fn set_key(&self, seat: u8, key: &str) -> Result<(), String>;
     async fn connections(&self, params: Value) -> Result<(), String>;
     fn delete_key(&self, seat: u8) -> Result<(), String>;
@@ -51,14 +54,36 @@ pub struct Plan {
 
 impl Plan {
     pub async fn execute(self, backend: &impl Backend) -> Result<(), String> {
-        // A worker can use the new configuration as soon as it sees the request. An old key
-        // must remain usable until the worker acknowledges the switch.
-        for (i, key) in self.keys.into_iter().enumerate() {
-            if let Some(key) = key {
-                backend.set_key(i as u8 + 1, &key.0)?;
+        // The worker can use a new connection immediately. Keep the previous keys only
+        // until it acknowledges the switch, and undo only writes that actually succeeded.
+        let mut previous = Vec::new();
+        let result = async {
+            for (i, key) in self.keys.into_iter().enumerate() {
+                if let Some(key) = key {
+                    let seat = i as u8 + 1;
+                    let old = backend.get_key(seat)?;
+                    backend.set_key(seat, &key.0)?;
+                    previous.push((seat, old));
+                }
             }
+            backend.connections(self.params).await
         }
-        backend.connections(self.params).await?;
+        .await;
+        if let Err(mut reason) = result {
+            let mut failed = false;
+            for (seat, old) in previous.into_iter().rev() {
+                let restored = match old {
+                    Some(key) => backend.set_key(seat, &key.0),
+                    None => backend.delete_key(seat),
+                };
+                failed |= restored.is_err();
+            }
+            if failed {
+                reason.push_str("。原来的密钥也没能恢复，请重新填写密钥后再保存。");
+            }
+            return Err(reason);
+        }
+        drop(previous);
         if self.delete_second {
             backend.delete_key(2)?;
         }
@@ -117,7 +142,8 @@ struct Row {
     original: Option<SettingsRow>,
     kind: Option<ProviderKind>,
     address: String,
-    // None means keep the stored credential. An empty draft is never a stored key.
+    // None means the user has not replaced the stored credential. It can only be
+    // used on its original host. Even an empty explicit replacement takes precedence.
     key: Option<Secret>,
     revealed: bool,
     status: Status,
@@ -125,6 +151,17 @@ struct Row {
 
 fn default_address(kind: Option<ProviderKind>) -> String {
     kind.and_then(ProviderKind::default_base_url).unwrap_or_default().into()
+}
+
+fn credential_host(address: &str) -> Option<String> {
+    // host_of is a display helper. Don't trust ambiguous authorities that a URL
+    // parser can treat as paths (e.g. a backslash before an @ sign).
+    let (scheme, rest) = address.trim().split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) || rest.split('/').next()?.contains(['\\', '@']) {
+        return None;
+    }
+    let host = host_of(address);
+    (!host.is_empty()).then_some(host)
 }
 
 impl Row {
@@ -136,8 +173,25 @@ impl Row {
         self.original.as_ref().and_then(|row| row.proxy.clone())
     }
 
+    fn uses_saved_key(&self) -> bool {
+        let (None, Some(original)) = (&self.key, &self.original) else { return false };
+        credential_host(&original.base_url).is_some_and(|host| credential_host(&self.address) == Some(host))
+    }
+
     fn has_key(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| !k.0.trim().is_empty())
+        self.key.as_ref().map_or_else(|| self.uses_saved_key(), |k| !k.0.trim().is_empty())
+    }
+
+    fn draft_key(&self) -> Option<Secret> {
+        self.key.as_ref().map(|k| Secret(k.0.trim().into()))
+    }
+
+    fn set_address(&mut self, address: String) {
+        self.address = address;
+        self.status = Status::Idle;
+        if self.key.is_none() {
+            self.revealed = false;
+        }
     }
 
     fn needs_confirmation(&self) -> bool {
@@ -156,7 +210,7 @@ impl Row {
             return Err((format!("请填写监督方 {seat} 的密钥。"), Field::Key(i)));
         }
         // Use the adapter's exact URL policy without ever loading the real credential.
-        let connection = Connection { kind, base_url: self.address.clone(), api_key: "placeholder".into(), proxy: None };
+        let connection = Connection { kind, base_url: self.address.trim().into(), api_key: "placeholder".into(), proxy: None };
         if let Err(ProviderError::Config(_)) = Provider::new(connection) {
             return Err((format!("监督方 {seat} 的地址格式不对。请填以 https:// 开头的完整地址（本机地址可以用 http://）。"), Field::Address(i)));
         }
@@ -192,7 +246,10 @@ pub struct View<'a> {
 
 impl Form {
     pub async fn open(backend: &impl Backend) -> Result<Self, String> {
-        let reply = backend.read().await?;
+        let reply = backend.read().await.map_err(|error| match error {
+            IpcError::VersionMismatch { .. } => format!("{error}。"),
+            _ => UNAVAILABLE.into(),
+        })?;
         let settings: Vec<SettingsRow> = serde_json::from_value(reply["settings"]["supervisors"].clone()).map_err(|_| UNAVAILABLE.to_string())?;
         let mut form = Self { rows: [Row::new(SERVICES[0]), Row::new(None)], following: false, sequence: 0, confirming: false, saving: false };
         for entry in settings {
@@ -232,6 +289,7 @@ impl Form {
         let active = row.kind.is_some();
         let independent = active && !shared;
         let testing = matches!(row.status, Status::Testing(_));
+        let saved = row.uses_saved_key();
         View {
             selection: SERVICES.iter().position(|k| *k == row.kind).unwrap_or(0),
             service_enabled: editable,
@@ -239,10 +297,16 @@ impl Form {
             address: &row.address,
             address_enabled: active && editable,
             warning: if warn && active { WARNING } else { "" },
-            key: if independent { row.key.as_ref().map_or(SAVED, |k| &k.0) } else { "" },
-            key_enabled: active && editable && row.key.is_some(),
-            masked: independent && row.key.is_some() && !row.revealed,
-            toggle: if row.key.is_none() {
+            key: if !independent {
+                ""
+            } else if saved {
+                SAVED
+            } else {
+                row.key.as_ref().map_or("", |k| &k.0)
+            },
+            key_enabled: active && editable && !saved,
+            masked: independent && !saved && !row.revealed,
+            toggle: if saved {
                 "更换"
             } else if row.revealed {
                 "隐藏"
@@ -273,15 +337,13 @@ impl Form {
                 let row = &mut self.rows[i];
                 if kind != row.kind && (i == 1 || kind.is_some()) {
                     row.kind = kind;
-                    row.address = default_address(kind);
-                    row.status = Status::Idle;
+                    row.set_address(default_address(kind));
                 }
             }
             Event::Address(i, text) if self.view(i).address_enabled => {
                 let row = &mut self.rows[i];
                 if row.address != text {
-                    row.address = text;
-                    row.status = Status::Idle;
+                    row.set_address(text);
                 }
             }
             Event::Key(i, key) if self.view(i).key_enabled => {
@@ -293,7 +355,7 @@ impl Form {
             }
             Event::ToggleKey(i) if self.view(i).toggle_visible => {
                 let row = &mut self.rows[i];
-                if row.key.is_none() {
+                if row.uses_saved_key() {
                     row.key = Some(Secret::default());
                     row.status = Status::Idle;
                     return Action::Focus(Field::Key(i));
@@ -309,7 +371,8 @@ impl Form {
                 let Some(kind) = row.kind else { return Action::None };
                 self.sequence += 1;
                 row.status = Status::Testing(self.sequence);
-                return Action::Test(self.sequence, Test { seat: i as u8 + 1, kind, base_url: row.address.clone(), proxy: row.proxy(), key: row.key.clone() });
+                let request = Test { seat: i as u8 + 1, kind, base_url: row.address.trim().into(), proxy: row.proxy(), key: row.draft_key() };
+                return Action::Test(self.sequence, request);
             }
             Event::Tested(i, id, result) if matches!(self.rows[i].status, Status::Testing(pending) if pending == id) => {
                 self.rows[i].status = match result {
@@ -355,9 +418,9 @@ impl Form {
             let shared = self.follows(i);
             let source = if shared { &self.rows[0] } else { row };
             if let Some(kind) = source.kind {
-                supervisors.push(json!({"seat":i+1, "kind":kind, "base_url":source.address, "shares_seat1_connection":shared, "proxy":row.proxy()}));
+                supervisors.push(json!({"seat":i+1, "kind":kind, "base_url":source.address.trim(), "shares_seat1_connection":shared, "proxy":row.proxy()}));
                 if !shared {
-                    keys[i] = row.key.clone();
+                    keys[i] = row.draft_key();
                 }
             } else {
                 supervisors.push(json!({"seat":i+1, "kind":null}));

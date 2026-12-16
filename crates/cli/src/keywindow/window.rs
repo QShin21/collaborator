@@ -1,9 +1,9 @@
 //! Win32 binding for the settings form. Window handles stay on the message-loop thread.
 
-use super::form::{Action, Backend, Event, Field, Form, Secret, UNAVAILABLE, services};
+use super::form::{Action, Backend, Event, Field, Form, Secret, services};
 use super::live::Live;
 use collab_platform::{Paths, win::wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use windows_sys::Win32::{
             TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
         },
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi},
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN},
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
         WindowsAndMessaging::*,
     },
 };
@@ -43,6 +43,8 @@ const SECOND: i32 = 20;
 // outside a render pass may change the draft.
 thread_local! {
     static UI: RefCell<Option<Window>> = const { RefCell::new(None) };
+    // Focus changes can query the default button while dispatch already borrows UI.
+    static DEFAULT_BUTTON: Cell<u16> = const { Cell::new(IDOK as u16) };
 }
 
 pub fn run(paths: Paths) -> i32 {
@@ -71,7 +73,7 @@ fn activate_existing() -> i32 {
                 if IsIconic(hwnd) != 0 {
                     ShowWindowAsync(hwnd, SW_RESTORE);
                 }
-                SetForegroundWindow(GetLastActivePopup(hwnd));
+                bring_forward(GetLastActivePopup(hwnd));
                 return 0;
             }
         }
@@ -80,19 +82,38 @@ fn activate_existing() -> i32 {
     1
 }
 
+fn bring_forward(hwnd: HWND) {
+    // Windows may deny a background worker's foreground request. Raise the
+    // window once without keeping it above the user's other work.
+    // SAFETY: the window is identified by handle only. FlashWindowEx borrows
+    // a fully initialized structure for the duration of the call.
+    unsafe {
+        if SetForegroundWindow(hwnd) == 0 {
+            let flags = SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            FlashWindowEx(&FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_ALL, uCount: 3, dwTimeout: 0 });
+        }
+    }
+}
+
 fn open(paths: Paths) -> Option<i32> {
     let runtime = Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
     let Some(backend) = Live::new(paths) else {
-        error(null_mut(), "密钥设置窗口只能使用 Windows 凭据管理器。");
+        message(null_mut(), "密钥设置窗口只能使用 Windows 凭据管理器。", MB_ICONERROR);
         return None;
     };
-    let Ok(form) = runtime.block_on(Form::open(&backend)) else {
-        error(null_mut(), UNAVAILABLE);
-        return None;
+    let form = match runtime.block_on(Form::open(&backend)) {
+        Ok(form) => form,
+        Err(reason) => {
+            message(null_mut(), &reason, MB_ICONERROR);
+            return None;
+        }
     };
     let hwnd = create_window()?;
     let (tx, rx) = mpsc::channel();
-    let mut window = Window { hwnd, form, backend: Arc::new(backend), runtime: runtime.handle().clone(), tx, rx, controls: Vec::new(), font: null_mut() };
+    let mut window =
+        Window { hwnd, form, backend: Arc::new(backend), runtime: runtime.handle().clone(), tx, rx, controls: Vec::new(), font: null_mut(), masks: [0; 2] };
     window.create_controls()?;
     // SAFETY: hwnd and its children are live on this thread until the message loop ends.
     unsafe {
@@ -103,6 +124,7 @@ fn open(paths: Paths) -> Option<i32> {
         }
         UI.set(Some(window));
         ShowWindow(hwnd, SW_SHOW);
+        bring_forward(hwnd);
         SetFocus(GetDlgItem(hwnd, SERVICE));
     }
     let result = messages(hwnd);
@@ -146,10 +168,7 @@ fn messages(hwnd: HWND) -> i32 {
                 0 => return 0,
                 _ => {}
             }
-            if msg.message == WM_KEYDOWN && (msg.wParam == VK_RETURN as usize || msg.wParam == VK_ESCAPE as usize) {
-                let id = if msg.wParam == VK_RETURN as usize { IDOK } else { IDCANCEL };
-                SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
-            } else if IsDialogMessageW(hwnd, &msg) == 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -158,6 +177,21 @@ fn messages(hwnd: HWND) -> i32 {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == DM_GETDEFID {
+        return ((DC_HASDEFID << 16) | u32::from(DEFAULT_BUTTON.get())) as LRESULT;
+    }
+    if msg == DM_SETDEFID {
+        let id = w as u16;
+        let old = DEFAULT_BUTTON.replace(id);
+        if old != id {
+            // SAFETY: these synchronous style changes use only child handles and integer parameters.
+            unsafe {
+                SendMessageW(GetDlgItem(hwnd, i32::from(old)), BM_SETSTYLE, BS_PUSHBUTTON as usize, 1);
+                SendMessageW(GetDlgItem(hwnd, i32::from(id)), BM_SETSTYLE, BS_DEFPUSHBUTTON as usize, 1);
+            }
+        }
+        return 1;
+    }
     if matches!(msg, WM_CLOSE | WM_COMMAND | WM_TIMER | WM_DPICHANGED) {
         UI.with(|slot| {
             let Ok(mut state) = slot.try_borrow_mut() else { return };
@@ -198,6 +232,7 @@ struct Window {
     rx: mpsc::Receiver<Event>,
     controls: Vec<(HWND, [i32; 4])>,
     font: HFONT,
+    masks: [usize; 2],
 }
 
 impl Window {
@@ -252,7 +287,11 @@ impl Window {
             self.add(ADDRESS + offset, "EDIT", "", edit, [88, y, 460, 25])?;
             self.add(WARNING + offset, "STATIC", "", 0, [88, y + 28, 460, 21])?;
             self.add(KEY_LABEL + offset, "STATIC", "密钥", 0, [38, y + 54, 48, 22])?;
-            self.add(KEY + offset, "EDIT", "", edit | ES_PASSWORD as u32, [88, y + 50, 376, 25])?;
+            let key = self.add(KEY + offset, "EDIT", "", edit | ES_PASSWORD as u32, [88, y + 50, 376, 25])?;
+            self.masks[i] = send(key, EM_GETPASSWORDCHAR, 0) as usize;
+            if self.masks[i] == 0 {
+                return None;
+            }
             self.add(TOGGLE + offset, "BUTTON", "", WS_TABSTOP, [472, y + 48, 76, 29])?;
             self.add(TEST + offset, "BUTTON", "", WS_TABSTOP, [88, y + 85, 102, 30])?;
             self.add(RESULT + offset, "EDIT", "", (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32, [202, y + 88, 346, 42])?;
@@ -356,12 +395,11 @@ impl Window {
                 });
             }
             Action::Confirm(text) => self.dispatch(Event::Confirmed(confirm(self.hwnd, text))),
-            Action::Error(reason, field) => {
-                error(self.hwnd, &reason);
-                if let Some(field) = field {
-                    self.focus(field);
-                }
+            Action::Error(reason, Some(field)) => {
+                message(self.hwnd, &reason, MB_ICONWARNING);
+                self.focus(field);
             }
+            Action::Error(reason, None) => message(self.hwnd, &reason, MB_ICONERROR),
             Action::Focus(field) => self.focus(field),
             Action::None | Action::Close => {}
         }
@@ -396,7 +434,7 @@ impl Window {
                 let key = child(KEY);
                 EnableWindow(key, view.key_enabled.into());
                 // Clear a draft before unmasking a field that now follows the first seat.
-                let mask = if view.masked { '•' as usize } else { 0 };
+                let mask = if view.masked { self.masks[i] } else { 0 };
                 if view.key.is_empty() {
                     set_text(key, "");
                 }
@@ -468,9 +506,9 @@ fn set_text(hwnd: HWND, text: &str) {
     std::hint::black_box(&buffer);
 }
 
-fn error(hwnd: HWND, message: &str) {
+fn message(hwnd: HWND, message: &str, icon: MESSAGEBOX_STYLE) {
     // SAFETY: both terminated strings live through the modal call. A null owner is valid.
-    unsafe { MessageBoxW(hwnd, wide(message).as_ptr(), wide(TITLE).as_ptr(), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(hwnd, wide(message).as_ptr(), wide(TITLE).as_ptr(), MB_OK | icon) };
 }
 
 fn confirm(hwnd: HWND, message: &str) -> bool {
