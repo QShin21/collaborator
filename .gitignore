@@ -9,6 +9,9 @@
 node_modules/
 /ui/.cache/
 
+# Release package (packaging/package.sh)
+/dist/
+
 # Editors and OS
 .DS_Store
 Thumbs.db

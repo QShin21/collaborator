@@ -3,6 +3,7 @@
 use super::{last_error, wide};
 use crate::Result;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
@@ -94,14 +95,14 @@ impl Drop for OwnerOnlySecurity {
 ///
 /// The pipe name is predictable, so another local account could create a pipe under it before
 /// the worker does. Such a pipe is owned by that account and is rejected here.
-pub fn pipe_owner_is_trusted(handle: *mut c_void) -> bool {
-    // SAFETY: `handle` is an open pipe handle owned by the caller; the descriptor returned by
-    // GetSecurityInfo is freed before returning and `owner` points into it.
+pub fn pipe_owner_is_trusted(handle: BorrowedHandle<'_>) -> bool {
+    // SAFETY: a borrowed handle is open for as long as the borrow lasts; the descriptor returned
+    // by GetSecurityInfo is freed before returning and `owner` points into it.
     unsafe {
         let mut owner: PSID = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let status = GetSecurityInfo(
-            handle,
+            handle.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner,
