@@ -1,8 +1,9 @@
 //! Token usage of a model call, and what it costs.
 //!
 //! The built-in prices are the vendors' list prices in US dollars per million tokens, standard
-//! tier, as published on 2026-12-16. They go stale; the settings let the user enter their own, and
-//! everything computed here is shown as an estimate.
+//! tier, as published on 2026-12-16; prices published in yuan are converted at a fixed rate.
+//! They go stale; the settings let the user enter their own, and everything computed here is
+//! shown as an estimate.
 
 use crate::settings::{PriceOverride, ProviderKind};
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,21 @@ const fn gemini(input: f64, output: f64, cached: f64) -> Price {
     Price::flat(Rates::free_writes(input, output, cached))
 }
 
+/// xAI: a prompt of 200K tokens or more doubles every rate for the whole request.
+const fn grok(input: f64, output: f64, cached: f64) -> Price {
+    Price::tiered(Rates::free_writes(input, output, cached), 199_999, Rates::free_writes(input * 2.0, output * 2.0, cached * 2.0))
+}
+
+/// Yuan to the US dollar, for list prices published in yuan. A round figure on the low side: the
+/// result is an estimate either way, and a low rate errs towards the expensive.
+const CNY_PER_USD: f64 = 7.0;
+
+/// Rates published in yuan per million tokens. These services charge nothing extra for writing
+/// to their automatic cache.
+const fn yuan(input: f64, output: f64, cached: f64) -> Rates {
+    Rates::free_writes(input / CNY_PER_USD, output / CNY_PER_USD, cached / CNY_PER_USD)
+}
+
 #[rustfmt::skip]
 const TABLE: &[(&str, Price)] = &[
     // Anthropic. Cache reads are a tenth of the input price except where the vendor set them lower.
@@ -213,6 +229,42 @@ const TABLE: &[(&str, Price)] = &[
     // DeepSeek, at peak-hour prices; off-peak is half.
     ("deepseek-flash",   Price::flat(Rates::free_writes(0.30, 1.20, 0.006))),
     ("deepseek-v4-pro",  Price::flat(Rates::free_writes(1.32, 3.96, 0.044))),
+
+    // xAI.
+    ("grok-4.7",  grok(2.0, 6.0, 0.50)),
+    ("grok-4.6",  grok(2.0, 6.0, 0.50)),
+    ("grok-4.5",  grok(2.0, 6.0, 0.30)),
+    ("grok-4.3",  grok(1.25, 2.5, 0.20)),
+
+    // Mistral. Where no cache price is published, cached tokens count at the input price.
+    ("mistral-large-4",       Price::flat(Rates::free_writes(0.70, 2.10, 0.07))),
+    ("mistral-large-4-0",     Price::flat(Rates::free_writes(0.70, 2.10, 0.07))),
+    ("mistral-large-latest",  Price::flat(Rates::free_writes(0.70, 2.10, 0.07))),
+    ("mistral-small-2603",    Price::flat(Rates::free_writes(0.15, 0.60, 0.15))),
+    ("mistral-small-latest",  Price::flat(Rates::free_writes(0.15, 0.60, 0.15))),
+    ("ministral-14b-latest",  Price::flat(Rates::free_writes(0.20, 0.20, 0.20))),
+    ("ministral-8b-latest",   Price::flat(Rates::free_writes(0.15, 0.15, 0.15))),
+    ("ministral-3b-latest",   Price::flat(Rates::free_writes(0.10, 0.10, 0.10))),
+
+    // Moonshot (Kimi), in yuan.
+    ("kimi-k3.1-pro",            Price::flat(yuan(13.0, 68.0, 1.30))),
+    ("kimi-k3.1-pro-highspeed",  Price::flat(yuan(26.0, 136.0, 1.30))),
+    ("kimi-k3",                  Price::flat(yuan(20.0, 100.0, 2.0))),
+
+    // Alibaba (Qwen), in yuan, Beijing region. A hit in the automatic cache costs a fifth of the
+    // input price, except on the Flash model, where the page gives no such figure.
+    ("qwen4-max",      Price::flat(yuan(10.0, 30.0, 2.0))),
+    ("qwen3.8-max",    Price::flat(yuan(12.0, 36.0, 2.4))),
+    ("qwen3.7-plus",   Price::tiered(yuan(2.0, 8.0, 0.4), 256_000, yuan(6.0, 24.0, 1.2))),
+    ("qwen3.8-flash",  Price::flat(yuan(0.8, 2.7, 0.8))),
+
+    // Zhipu (GLM), in yuan. GLM-5.1 costs more from 32K prompt tokens on.
+    ("glm-5.4",         Price::flat(yuan(8.0, 28.0, 2.0))),
+    ("glm-5.3",         Price::flat(yuan(8.0, 28.0, 2.0))),
+    ("glm-5.3-flash",   Price::flat(yuan(0.8, 2.8, 0.23))),
+    ("glm-5.3-flashx",  Price::flat(yuan(2.0, 7.0, 0.57))),
+    ("glm-5.2",         Price::flat(yuan(8.0, 28.0, 2.0))),
+    ("glm-5.1",         Price::tiered(yuan(6.0, 24.0, 1.3), 31_999, yuan(8.0, 28.0, 2.0))),
 ];
 
 #[cfg(test)]
@@ -258,6 +310,24 @@ mod tests {
         assert!(close(long, 200_000.0 * 16.0 / 1e6 + 72_001.0 * 0.80 / 1e6 + 1_000.0 * 60.0 / 1e6), "{long}");
         let haiku = cost_usd(&[], "claude-haiku-5-5", &usage(150_000, 0, 0, 0)).unwrap();
         assert!(close(haiku, 150_000.0 * 0.50 / 1e6), "{haiku}");
+    }
+
+    #[test]
+    fn prices_in_yuan_are_converted_and_other_vendors_tier_at_their_own_thresholds() {
+        let kimi = cost_usd(&[], "kimi-k3.1-pro", &usage(1_000_000, 0, 0, 1_000_000)).unwrap();
+        assert!(close(kimi, (13.0 + 68.0) / 7.0), "{kimi}");
+        assert_eq!(price_of(&[], "kimi-k3.1-pro-highspeed").unwrap().rates.input, 26.0 / 7.0, "not priced as kimi-k3.1-pro");
+        assert_eq!(price_of(&[], "kimi/kimi-k3").unwrap().rates.output, 100.0 / 7.0);
+        assert_eq!(price_of(&[], "qwen3.8-max-0902").unwrap().rates.input, 12.0 / 7.0);
+        assert_eq!(price_of(&[], "GLM-5.3-FlashX").unwrap().rates.input, 2.0 / 7.0);
+        assert_eq!(price_of(&[], "glm-5.3-flash").unwrap().rates.input, 0.8 / 7.0);
+        // GLM-5.1 moves to the higher rates at 32K prompt tokens, Grok at 200K.
+        assert!(close(cost_usd(&[], "glm-5.1", &usage(31_999, 0, 0, 0)).unwrap(), 31_999.0 * 6.0 / 7.0 / 1e6));
+        assert!(close(cost_usd(&[], "glm-5.1", &usage(32_000, 0, 0, 0)).unwrap(), 32_000.0 * 8.0 / 7.0 / 1e6));
+        assert!(close(cost_usd(&[], "grok-4.7", &usage(199_999, 0, 0, 0)).unwrap(), 199_999.0 * 2.0 / 1e6));
+        assert!(close(cost_usd(&[], "grok-4.7", &usage(150_000, 50_000, 0, 1_000)).unwrap(), (150_000.0 * 4.0 + 50_000.0 * 1.0 + 1_000.0 * 12.0) / 1e6));
+        assert_eq!(price_of(&[], "mistral-large-latest").unwrap().rates.output, 2.10);
+        assert!(price_of(&[], "mistral-large-2411").is_none(), "an older Mistral Large is a different model");
     }
 
     #[test]
