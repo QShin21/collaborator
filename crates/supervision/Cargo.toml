@@ -8,8 +8,9 @@ publish.workspace = true
 
 [dependencies]
 collab-core.workspace = true
-collab-providers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
+
+[dev-dependencies]
 tokio.workspace = true
+collab-providers.workspace = true
