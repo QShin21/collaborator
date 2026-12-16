@@ -81,11 +81,14 @@ fn open_panel(app: &App, params: &Value) -> Result<Value, RpcError> {
 async fn wait_for_snapshot(app: &App, params: &Value) -> Result<Value, RpcError> {
     let thread_id = panel_thread(app, params)?;
     app.note_watched(&thread_id);
+    app.follow_running(&thread_id);
     let args = params.get("args").cloned().unwrap_or(Value::Null);
     let known = args.get("known_version").and_then(Value::as_i64);
     let wait = Duration::from_millis(args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0)).min(MAX_WAIT);
     let deadline = Instant::now() + wait;
     loop {
+        // A panel that is waiting here is still looking.
+        app.note_watched(&thread_id);
         // Register for the signal before looking, so a change in between is not missed.
         let changed = app.changed.notified();
         tokio::pin!(changed);

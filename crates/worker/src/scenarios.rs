@@ -157,6 +157,19 @@ fn ran(command: &str, exit_code: i32, output: &str) -> Item {
     }
 }
 
+/// A command the assistant started and that has not come back yet.
+fn running(command: &str) -> Item {
+    Item::Command {
+        id: item_id(),
+        command: command.to_string(),
+        cwd: None,
+        exit_code: None,
+        status: ExecStatus::InProgress,
+        output: String::new(),
+        duration_ms: None,
+    }
+}
+
 /// One conversation in the host, and the hooks the host fires as it goes on.
 struct Talk<'a> {
     bench: &'a Bench,
@@ -1277,6 +1290,30 @@ async fn clearing_removes_what_was_kept_and_supervision_goes_on_from_the_next_tu
     assert!(bench.app.store.settings().unwrap().setup_complete(), "settings are not records");
 }
 
+/// The host fires no hook while a turn runs. What the assistant is doing is only followed while
+/// a panel keeps asking, and a panel that is opened in the middle of a turn has it picked up.
+#[tokio::test]
+async fn a_panel_that_asks_has_a_running_turn_followed() {
+    let bench = Bench::new(settings(1), Scripted::new().answer(1, Kind::Intake, new_task()));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    talk.turns.last_mut().unwrap().items.push(running("cargo test import"));
+    talk.publish();
+    assert_ne!(bench.snapshot("th-1")["activity"]["doing"], "正在运行 cargo test import", "nobody is looking, so nobody followed it");
+
+    let token = bench.app.tokens.issue("th-1");
+    bench.call("panel.snapshot", json!({ "args": { "token": token, "wait_ms": 0 }, "host_thread_id": "th-1" })).await.unwrap();
+    let mut doing = Value::Null;
+    for _ in 0..400 {
+        doing = bench.snapshot("th-1")["activity"]["doing"].clone();
+        if doing == "正在运行 cargo test import" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(doing, "正在运行 cargo test import");
+}
+
 // ---- samples for the pages -----------------------------------------------------------------
 
 /// What the worker answers at the moments the design names, kept for the pages to be built and
@@ -1757,15 +1794,7 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     samples.keep("panel.disagree", snap);
     let decided = bench.panel("decide", "th-1", json!({ "id": decision, "choice": 0, "how": "send" })).await.unwrap();
     talk.says(decided["text"].as_str().unwrap()).await;
-    talk.turns.last_mut().unwrap().items.push(Item::Command {
-        id: item_id(),
-        command: "cargo test import".into(),
-        cwd: None,
-        exit_code: None,
-        status: ExecStatus::InProgress,
-        output: String::new(),
-        duration_ms: None,
-    });
+    talk.turns.last_mut().unwrap().items.push(running("cargo test import"));
     talk.publish();
     bench.app.kick("th-1");
     bench.app.settle().await;

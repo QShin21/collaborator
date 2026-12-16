@@ -55,6 +55,17 @@ impl App {
         watched.insert(thread_id.to_string(), now);
     }
 
+    /// A panel is looking at a conversation whose turn is still running. The host fires no hook
+    /// while a turn runs, so nothing else would bring the conversation back into view.
+    pub(crate) fn follow_running(&self, thread_id: &str) {
+        if lock(&self.lanes).running.contains(thread_id) {
+            return;
+        }
+        if matches!(self.store.thread(thread_id), Ok(Some(thread)) if thread.extra.active_turn.is_some()) {
+            self.kick(thread_id);
+        }
+    }
+
     fn is_watched(&self, thread_id: &str) -> bool {
         lock(&self.watched).get(thread_id).is_some_and(|at| now_ms() - *at < WATCHED_FOR_MS)
     }
