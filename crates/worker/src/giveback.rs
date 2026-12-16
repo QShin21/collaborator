@@ -10,7 +10,7 @@ use collab_core::event::HookOutput;
 use collab_core::review::NextStep;
 use collab_core::settings::Settings;
 use collab_core::state::Verdict;
-use collab_core::text::{normalize, strip_unknown_urls, truncate_chars};
+use collab_core::text::{normalize, truncate_chars};
 use collab_core::util::now_ms;
 use collab_ipc::RpcError;
 use collab_storage::{AdviceRow, ThreadRow, s};
@@ -130,7 +130,8 @@ pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64
     let advice = app.store.live_advice(thread_id).ok()?;
     let fresh = |a: &&AdviceRow| a.state == s::ADVICE_NEW && a.goal_version == version && a.turn_number >= recent_from;
 
-    let standing = standing(app, thread_id, &advice).filter(|st| !st.verdict.is_ok() && st.goal_version == version && st.turn >= recent_from);
+    let standing =
+        standing(app, thread_id, &advice).filter(|st| (!st.verdict.is_ok() || st.conclusion_new) && st.goal_version == version && st.turn >= recent_from);
     let direction = standing.filter(|st| match st.conclusion_id {
         Some(_) => st.conclusion_new,
         None => st.turn > thread.extra.relayed_check_turn,
@@ -143,16 +144,16 @@ pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64
     let rework: Vec<&AdviceRow> = advice.iter().filter(fresh).filter(|a| a.kind == s::ADVICE_REWORK).collect();
     let next_steps: Vec<NextStep> = steps.iter().map(|a| NextStep { text: a.text.clone(), done_when: a.done_when.clone(), basis: a.basis.clone() }).collect();
     let rework_texts: Vec<String> = rework.iter().map(|a| a.text.clone()).collect();
-    let reason = direction.as_ref().map(|st| strip_unknown_urls(&st.reason, "")).unwrap_or_default();
+    let reason = direction.as_ref().map(|st| st.reason.as_str()).unwrap_or_default();
     // Everything here was checked against the conversation when it was stored.
     let source = advice.iter().map(|a| format!("{}\n{}\n{}", a.text, a.done_when, a.basis)).collect::<Vec<_>>().join("\n");
-    let items = deliver::Relay {
-        verdict: direction.as_ref().map(|st| st.verdict).unwrap_or(Verdict::OnTrack),
-        reason: &reason,
-        next_steps: &next_steps,
-        rework: &rework_texts,
+    let items =
+        deliver::Relay { verdict: direction.as_ref().map(|st| st.verdict).unwrap_or(Verdict::OnTrack), reason, next_steps: &next_steps, rework: &rework_texts };
+    let relayed = if direction.as_ref().is_some_and(|st| st.conclusion_new) {
+        deliver::relay_review(&items, lang_of(thread), &source)?
+    } else {
+        deliver::relay(&items, lang_of(thread), &source)?
     };
-    let relayed = deliver::relay(&items, lang_of(thread), &source)?;
 
     let mut ids: Vec<i64> = steps.iter().chain(&rework).map(|a| a.id).collect();
     ids.extend(direction.as_ref().and_then(|st| st.conclusion_id));
@@ -262,7 +263,15 @@ pub(crate) async fn gate_wait(app: &App, params: &Value) -> Result<Value, RpcErr
         row.merged.as_ref().and_then(|merged| serde_json::from_value::<Checked>(merged.clone()).ok()).map(|checked| checked.blocking).unwrap_or_default();
     // The thread as it is now: the check has changed it since the event arrived.
     let thread = app.store.thread(&thread_id).map_err(db)?.unwrap_or(thread);
-    let reason = if row.check_status == s::CHECK_DONE && row.goal_version == thread.state.goal_version() {
+    // The user can pause or withdraw consent while the check is in flight.
+    let settings = app.store.settings().map_err(db)?;
+    let reason = if row.check_status == s::CHECK_DONE
+        && row.goal_version == thread.state.goal_version()
+        && settings.auto_gate
+        && stored_scope(&settings, &thread) == Scope::Ready
+        && thread.extra.gate_phase.as_deref() == Some("waiting")
+        && models::exhausted(app, &settings, &thread_id, 0.0).is_none()
+    {
         deliver::gate(&blocking, lang_of(&thread), &blocking.join("\n"))
     } else {
         None

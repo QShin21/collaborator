@@ -798,6 +798,14 @@ impl Store {
         Ok(self.conn().query_row("SELECT MAX(received_ms) FROM event", [], |r| r.get(0))?)
     }
 
+    pub fn was_compacted(&self, thread_id: &str, turn_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM event WHERE thread_id = ?1 AND turn_id = ?2 AND name = 'PostCompact')",
+            params![thread_id, turn_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn event_count(&self, thread_id: &str) -> Result<u64> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM event WHERE thread_id = ?1", [thread_id], |r| r.get::<_, i64>(0))? as u64)
     }
@@ -896,6 +904,17 @@ impl Store {
         )?;
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
         Ok(())
+    }
+
+    /// Only a failure on the latest turn can be retried after a credential change.
+    pub fn latest_failed_checks(&self) -> Result<Vec<TurnRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TURN_COLUMNS} FROM turn t WHERE check_status = 'failed'
+             AND number = (SELECT MAX(number) FROM turn WHERE thread_id = t.thread_id)"
+        ))?;
+        let rows = stmt.query_map([], turn_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Turns that were passed over for the given reason are due for a check again.

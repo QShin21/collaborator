@@ -137,13 +137,13 @@ pub fn exhausted(app: &App, settings: &Settings, thread_id: &str, extra_usd: f64
     let reserved = lock(&app.reserved);
     if let Some(cap) = settings.daily_budget_usd {
         let spent = app.store.spend_since(collab_platform::time::local_day_start_ms(now_ms())).unwrap_or(0.0);
-        if spent + reserved.total + extra_usd > cap {
+        if spent >= cap || spent + reserved.total + extra_usd > cap {
             return Some(DAILY);
         }
     }
     if let Some(cap) = settings.thread_budget_usd {
         let spent = app.store.spend_thread(thread_id).unwrap_or(0.0);
-        if spent + reserved.by_thread.get(thread_id).copied().unwrap_or(0.0) + extra_usd > cap {
+        if spent >= cap || spent + reserved.by_thread.get(thread_id).copied().unwrap_or(0.0) + extra_usd > cap {
             return Some(THREAD);
         }
     }
@@ -173,6 +173,14 @@ impl Gateway<'_> {
 impl Models for Gateway<'_> {
     fn ask(&self, seat: Seat, tier: Tier, ask: Ask) -> BoxFuture<'_, Result<Reply, Failure>> {
         Box::pin(async move {
+            // A previous call may have been in flight when the user changed the sending scope.
+            let current = self.app.store.settings().map_err(|e| Failure::new("not_configured", e.to_string()))?;
+            let thread = self.app.store.thread(self.thread_id).ok().flatten();
+            if !thread.is_some_and(|row| crate::sync::stored_scope(&current, &row) == crate::sync::Scope::Ready)
+                || current.supervisor(seat) != self.settings.supervisor(seat)
+            {
+                return Err(Failure::new("not_configured", "sending scope changed"));
+            }
             let model = model_of(self.settings, seat, tier)?;
             let _hold = self.hold(estimate_usd(self.settings, &model, &ask)).map_err(|mut failure| {
                 failure.model = model.clone();

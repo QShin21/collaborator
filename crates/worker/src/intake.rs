@@ -72,15 +72,13 @@ pub fn record(app: &App, settings: &Settings, envelope: &HookEnvelope) -> Result
     // A conversation in a directory the user excluded is not read, and what its events carry of
     // it is not kept either. That the events happened is still recorded.
     let keep_text = !thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd));
+    // PostCompact may omit the id. Only a live event can safely inherit the active turn.
+    let turn_id = match &envelope.event {
+        HookEvent::PostCompact { .. } if !late => envelope.event.turn_id().or(thread.extra.active_turn.as_deref()),
+        event => event.turn_id(),
+    };
     app.store
-        .add_event(
-            &envelope.thread_id,
-            envelope.event.name(),
-            envelope.event.turn_id(),
-            envelope.received_at_ms,
-            &delivery,
-            &detail(&envelope.event, keep_text),
-        )
+        .add_event(&envelope.thread_id, envelope.event.name(), turn_id, envelope.received_at_ms, &delivery, &detail(&envelope.event, keep_text))
         .map_err(db)?;
 
     let at = envelope.received_at_ms;

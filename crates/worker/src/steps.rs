@@ -39,6 +39,11 @@ fn gateway<'a>(app: &'a App, ctx: &'a Ctx) -> Gateway<'a> {
     Gateway { app, settings: &ctx.settings, thread_id: &ctx.thread.thread_id }
 }
 
+// The economy setting limits both fast stages, including their fallback seats.
+fn fast_seats(ctx: &Ctx) -> &[Seat] {
+    if ctx.settings.intensity == Intensity::Economy { &ctx.seats[..ctx.seats.len().min(1)] } else { &ctx.seats }
+}
+
 fn material(app: &App, ctx: &Ctx, turn: u32, tier: Tier, facts_only: bool) -> Material {
     let cache = app.store.last_call_ms(ctx.thread_id()).ok().flatten().is_some_and(|at| now_ms() - at < CACHE_WARM_MS);
     context::build(&context::Request {
@@ -196,7 +201,7 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
     }
     let outcome = {
         let material = material(app, ctx, number, Tier::Fast, true);
-        plan::intake(&gateway(app, ctx), &ctx.seats, &material, &ctx.thread.state).await
+        plan::intake(&gateway(app, ctx), fast_seats(ctx), &material, &ctx.thread.state).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, None, number), &outcome.calls);
     // Looked at, whatever came of it: the turn's check reads the same message again.
@@ -251,6 +256,17 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
     working(app, ctx, None);
 }
 
+fn turn_signals(app: &App, ctx: &Ctx, number: u32) -> Signals {
+    let mut signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    // Some histories omit compaction even though the host announced it.
+    if !signals.compacted
+        && let Some(turn) = ctx.turn(number)
+    {
+        signals.compacted = app.store.was_compacted(ctx.thread_id(), &turn.id).unwrap_or(false);
+    }
+    signals
+}
+
 /// Ask the fast models about one finished turn and write down what they say.
 async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, Signals)> {
     let turn = ctx.turn(number)?;
@@ -280,13 +296,12 @@ async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, S
     log_db("a turn could not be marked", app.store.set_turn_check(&thread_id, &turn_id, s::CHECK_RUNNING, None, None, None, version, now_ms()));
     working(app, ctx, Some(format!("checking:{number}")));
 
-    let signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let signals = turn_signals(app, ctx, number);
     let sent = sent_decisions(app, ctx, number);
-    let coverage = if ctx.settings.intensity == Intensity::Economy { Coverage::One } else { Coverage::All };
     let outcome = {
         let material = material(app, ctx, number, Tier::Fast, false);
         let situation = Situation { material: &material, state: &ctx.thread.state, signals: &signals, sent: &sent };
-        check::run(&gateway(app, ctx), &ctx.seats, coverage, &situation).await
+        check::run(&gateway(app, ctx), fast_seats(ctx), Coverage::All, &situation).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, None, number), &outcome.calls);
     let source = publish::source_of(ctx);
@@ -378,7 +393,15 @@ async fn follow_up(app: &App, ctx: &mut Ctx, number: u32, checked: &Checked, sig
     if recent.iter().any(|round| round.turn_number == number && round.status != s::ROUND_FAILED && round.trigger != Trigger::Manual.as_str()) {
         return;
     }
-    let Some(trigger) = check::trigger(checked, signals, &pace) else { return };
+    let trigger = check::trigger(checked, signals, &pace);
+    let trigger = match trigger {
+        // A concrete checkpoint still determines what the reviewers should look at.
+        Some(reason @ (Trigger::Plan | Trigger::Completion | Trigger::Question | Trigger::Looping)) => reason,
+        _ if checked.differs && ctx.settings.intensity == Intensity::Standard => Trigger::Disagreement,
+        Some(reason) => reason,
+        None if pace.every_turn => Trigger::Periodic,
+        None => return,
+    };
     if app.shutting_down() {
         return;
     }
@@ -493,7 +516,7 @@ async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, fo
     }
     working(app, ctx, Some(format!("reviewing:{number}")));
     let seed = format!("{}:{round}", ctx.thread_id());
-    let signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let signals = turn_signals(app, ctx, number);
     let sent = sent_decisions(app, ctx, number);
     let notes: Vec<(Seat, String)> = checked.map(|c| ctx.seats.iter().map(|seat| (*seat, c.note_of(*seat))).collect()).unwrap_or_default();
     let (outcome, first_turn) = {
@@ -501,7 +524,13 @@ async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, fo
         let source = Source::of(&ctx.snapshot, material.first_turn, number);
         let situation = Situation { material: &material, state: &ctx.thread.state, signals: &signals, sent: &sent };
         let request = review::Request { situation, trigger, notes: &notes, focus, source: &source, seed: &seed };
-        (review::run(&gateway(app, ctx), &ctx.seats, &request).await, material.first_turn)
+        let models = gateway(app, ctx);
+        let outcome = if ctx.settings.intensity == Intensity::Deep {
+            review::run_deep(&models, &ctx.seats, &request).await
+        } else {
+            review::run(&models, &ctx.seats, &request).await
+        };
+        (outcome, material.first_turn)
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), number), &outcome.calls);
     let answered: Vec<Seat> = outcome.published.as_ref().map(|p| p.seats()).unwrap_or_default();

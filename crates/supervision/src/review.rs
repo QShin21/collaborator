@@ -341,7 +341,8 @@ pub(crate) fn decision_line(decision: &DecisionDraft) -> String {
 fn listing(numbered: &Numbered, reviews: &[SeatReview], seed: &str) -> String {
     let mut overall: Vec<String> = reviews.iter().map(|r| format!("- {}：{}", r.review.verdict.label(), r.review.summary)).collect();
     shuffle(&mut overall, &format!("{seed}:overall"));
-    let mut out = vec![format!("## 两位评审各自的总体结论（顺序是打乱的）\n{}", overall.join("\n"))];
+    let heading = if reviews.len() == 1 { "评审的总体结论" } else { "两位评审各自的总体结论（顺序是打乱的）" };
+    let mut out = vec![format!("## {heading}\n{}", overall.join("\n"))];
     let mut part = |title: &str, lines: Vec<String>| {
         if !lines.is_empty() {
             out.push(format!("## {title}\n{}", lines.join("\n")));
@@ -493,6 +494,15 @@ pub struct Outcome {
 }
 
 pub async fn run(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> Outcome {
+    collect_reviews(models, seats, request, false).await
+}
+
+/// Deep mode also weighs a single configured reviewer's numbered claims.
+pub async fn run_deep(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> Outcome {
+    collect_reviews(models, seats, request, true).await
+}
+
+async fn collect_reviews(models: &dyn Models, seats: &[Seat], request: &Request<'_>, deep: bool) -> Outcome {
     let turn = request.situation.material.turn;
     let note_of = |seat: Seat| request.notes.iter().find(|(s, _)| *s == seat).map(|(_, note)| note.as_str()).unwrap_or_default();
     let calls: Vec<BoxFuture<'_, (CallRecord, Result<Review, model::Failure>)>> = seats
@@ -537,6 +547,9 @@ pub async fn run(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> 
             decisions: review.decisions.clone(),
             reply_for_user: review.reply_for_user.clone(),
         };
+        if deep && seats.len() == 1 {
+            weigh(models, &mut outcome, &mut published, &numbered, request.situation.material, request.situation.state, request.seed).await;
+        }
         outcome.published = Some(published);
         return outcome;
     }
@@ -551,9 +564,11 @@ pub async fn run(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> 
 async fn weigh(models: &dyn Models, outcome: &mut Outcome, published: &mut Published, numbered: &Numbered, material: &Material, state: &TaskState, seed: &str) {
     let listing = listing(numbered, &published.reviews, seed);
     let ask = prompt::synthesis(material, state, &listing);
-    published.status = Status::SideBySide;
-    published.synthesized_by = None;
-    published.merged = unweighed(numbered, &published.reviews);
+    if published.reviews.len() > 1 {
+        published.status = Status::SideBySide;
+        published.synthesized_by = None;
+        published.merged = unweighed(numbered, &published.reviews);
+    }
     for seat in published.seats() {
         let (mut record, result) = model::call::<SynthesisAnswer>(models, seat, Tier::Strong, ask.clone()).await;
         let assembled = result.map_err(|failure| failure.message).and_then(|answer| assemble(numbered, &answer, &published.reviews));
