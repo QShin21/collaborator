@@ -73,6 +73,13 @@ impl Bench {
         Bench { app, history, models, _shutdown: shutdown, _tmp: tmp }
     }
 
+    /// The user saved keys for these reviewers in the key window.
+    fn keys(&self, seats: &[collab_core::review::Seat]) {
+        for seat in seats {
+            self.app.creds.set(&collab_platform::creds::key_name(*seat), "a-key-for-tests").unwrap();
+        }
+    }
+
     /// A hook event arrives; everything it sets off has finished when this returns.
     async fn hook(&self, thread: &str, event: HookEvent) -> Value {
         let answer = self.hook_only(thread, event);
@@ -1268,4 +1275,334 @@ async fn clearing_removes_what_was_kept_and_supervision_goes_on_from_the_next_tu
     assert_eq!(bench.app.store.thread_count().unwrap(), 0);
     assert_eq!(bench.snapshot("th-2")["known"], false);
     assert!(bench.app.store.settings().unwrap().setup_complete(), "settings are not records");
+}
+
+// ---- samples for the pages -----------------------------------------------------------------
+
+/// What the worker answers at the moments the design names, kept for the pages to be built and
+/// tested against. `COLLAB_UI_FIXTURES=<directory>` writes them out as files.
+struct Samples(Vec<(String, Value)>);
+
+impl Samples {
+    fn keep(&mut self, name: &str, value: Value) {
+        assert!(!self.0.iter().any(|(known, _)| known == name), "{name} twice");
+        self.0.push((name.to_string(), value));
+    }
+
+    /// A request the way the page makes it: the answer as the page gets it, errors included.
+    async fn panel(&mut self, name: &str, bench: &Bench, method: &str, thread: &str, args: Value) -> Value {
+        let answer = match bench.panel(method, thread, args).await {
+            Ok(Value::Object(mut body)) => {
+                body.entry("ok").or_insert(json!(true));
+                Value::Object(body)
+            }
+            Ok(other) => json!({ "ok": true, "value": other }),
+            Err(e) => json!({ "ok": false, "error": { "code": e.code, "message": e.message } }),
+        };
+        self.keep(name, answer.clone());
+        answer
+    }
+
+    fn write(&self) {
+        let Ok(dir) = std::env::var("COLLAB_UI_FIXTURES") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, value) in &self.0 {
+            std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_samples_for_the_pages_are_what_the_worker_answers() {
+    let mut samples = Samples(Vec::new());
+
+    // A conversation that starts well and then drifts, with two reviewers.
+    let bench = Bench::new(settings(2), drifting());
+    bench.keys(&[1, 2]);
+    samples.keep("panel.unknown", bench.snapshot("th-none"));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    samples.keep("panel.first-turn-running", bench.snapshot("th-1"));
+    talk.answers(vec![said("我先加一张游标表记录进度。")]).await;
+    samples.keep("panel.on-track", bench.snapshot("th-1"));
+    talk.turn("继续", vec![ran("cargo bench", 0, "query 12ms -> 7ms"), said("我顺手把查询也优化了，改了三个索引。")]).await;
+    let snap = bench.snapshot("th-1");
+    samples.keep("panel.drift-reviewed", snap.clone());
+    let opened = bench.call("panel.open", json!({ "args": {}, "host_thread_id": "th-1", "host": {} })).await.unwrap();
+    lock(&bench.app.watched).clear();
+    samples.keep("open.thread", and(opened, json!({ "ok": true })));
+    let (review, decision, step) = (snap["reviews"]["items"][0]["id"].clone(), snap["decisions"][0]["id"].clone(), snap["advice"]["items"][0]["id"].clone());
+    samples.panel("review-detail.review", &bench, "review_detail", "th-1", json!({ "round_id": review })).await;
+    samples.panel("review-detail.list", &bench, "review_detail", "th-1", json!({})).await;
+    samples.panel("decide.preview", &bench, "decide", "th-1", json!({ "id": decision, "choice": 0, "how": "preview" })).await;
+    samples.panel("deliver.preview", &bench, "deliver", "th-1", json!({ "advice_id": step, "how": "preview" })).await;
+    samples.keep("error.bad-token", {
+        let refused = bench.call("panel.snapshot", json!({ "args": { "token": "nope" }, "host_thread_id": "th-1" })).await.unwrap_err();
+        json!({ "ok": false, "error": { "code": refused.code, "message": refused.message } })
+    });
+    let version = snap["version"].clone();
+    let unchanged = bench
+        .call(
+            "panel.snapshot",
+            json!({ "args": { "token": bench.app.tokens.issue("th-1"), "known_version": version, "wait_ms": 0 }, "host_thread_id": "th-1" }),
+        )
+        .await
+        .unwrap();
+    lock(&bench.app.watched).clear();
+    samples.keep("snapshot.unchanged", and(unchanged, json!({ "ok": true })));
+    talk.says("继续").await;
+    let snap = bench.snapshot("th-1");
+    samples.keep("panel.relayed", snap.clone());
+    let relay = snap["reviews"]["items"].as_array().unwrap().iter().find(|item| item["kind"] == "relay").unwrap()["id"].clone();
+    samples.panel("review-detail.relay", &bench, "review_detail", "th-1", json!({ "round_id": relay })).await;
+    samples.panel("decide.draft", &bench, "decide", "th-1", json!({ "id": decision, "choice": 0, "how": "draft" })).await;
+    samples.panel("decide.missing-choice", &bench, "decide", "th-1", json!({ "id": decision, "how": "send" })).await;
+    samples.keep("panel.decision-drafted", bench.snapshot("th-1"));
+    samples
+        .panel(
+            "edit-goal.saved",
+            &bench,
+            "edit_goal",
+            "th-1",
+            json!({ "goal": "订单导入支持断点续传", "constraints": ["不改现有表结构"], "acceptance": ["中断后重跑不产生重复行"] }),
+        )
+        .await;
+    samples.panel("pause.on", &bench, "pause", "th-1", json!({ "paused": true })).await;
+    samples.keep("panel.paused", bench.snapshot("th-1"));
+    samples.keep("home.overview", and(bench.call("home.overview", json!({ "args": {}, "host": {} })).await.unwrap(), json!({ "ok": true })));
+    samples.keep("home.settings", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
+    // What differs from one machine and one run to the next is put in as on a user's machine.
+    let here = json!({ "ok": true, "pid": 4242, "data_dir": "C:\\Users\\me\\AppData\\Local\\Collaborator" });
+    samples.keep("home.health", and(bench.call("health", json!({ "args": {} })).await.unwrap(), here));
+    let saved = bench.call("home.settings_update", json!({ "args": { "patch": { "intensity": "deep", "daily_budget_usd": 3 } } })).await.unwrap();
+    bench.app.settle().await;
+    samples.keep("settings-update.saved", and(saved, json!({ "ok": true })));
+    samples.panel("clear-data.thread", &bench, "clear_data", "th-1", json!({ "scope": "thread" })).await;
+    samples.keep("panel.cleared", bench.snapshot("th-1"));
+
+    // Independent plans, then the comparison with the assistant's own.
+    let plan = |approach: &str| json!({ "approach": approach, "points": [{ "question": "进度记在哪里？", "choice": "数据库里的游标表", "why": "重启后还在", "alternatives": "内存" }], "steps": ["建游标表", "改导入循环"], "risks": ["并发导入"], "acceptance": ["中断后重跑行数不变"], "questions": [] });
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, and(new_task(), json!({ "worth_planning": true })))
+        .answer(1, Kind::Proposal, plan("用游标表记录每个文件导到哪一行"))
+        .answer(2, Kind::Proposal, plan("按文件哈希去重，再记录偏移量"))
+        .answer(1, Kind::Quick, quick("plan_proposed", "on_track", "提了方案"))
+        .answer(2, Kind::Quick, quick("plan_proposed", "on_track", "方案和目标一致"))
+        .script(1, Kind::Compare, |ask| {
+            Ok(json!({
+                "points": [{ "question": "进度记在哪里？", "gpt": "记在内存里", "point_ids": numbers(&ask.blocks[0].text, 'P'), "recommendation": "记在游标表里", "reason": "进程重启后内存里的进度就没了" }],
+                "decisions": [{ "question": "进度记在哪里？", "options": [{ "label": "游标表", "cost": "多一张表" }, { "label": "内存", "cost": "重启后丢失" }], "recommended": 0, "why": "要求中断后能续上" }]
+            }))
+        });
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    samples.keep("panel.plans-proposed", bench.snapshot("th-1"));
+    talk.answers(vec![said("我的方案：把进度记在内存里，导完一批提交一次。可以吗？")]).await;
+    let snap = bench.snapshot("th-1");
+    samples.keep("panel.plans-compared", snap.clone());
+    samples.panel("review-detail.compare", &bench, "review_detail", "th-1", json!({ "round_id": snap["reviews"]["items"][0]["id"] })).await;
+
+    // The gate holds the end of a turn and sends the assistant back.
+    let unfinished = json!({ "blocking": ["测试 resume_twice 还在失败"] });
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, and(quick("claims_done", "maybe_off", "说做完了，但测试是失败的"), unfinished.clone()))
+        .answer(2, Kind::Quick, and(quick("claims_done", "maybe_off", "测试没有通过"), unfinished));
+    let mut with_gate = settings(2);
+    with_gate.auto_gate = true;
+    let bench = Bench::new(with_gate, models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    let stop = talk.end(vec![ran("cargo test import", 101, "test resume_twice ... FAILED"), said("导入已经全部完成。")]);
+    bench.hook_only("th-1", stop);
+    samples.keep("panel.gate-waiting", bench.snapshot("th-1"));
+    bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
+    bench.app.settle().await;
+    let snap = bench.snapshot("th-1");
+    samples.keep("panel.gate-blocked", snap.clone());
+    samples.panel("review-detail.gate", &bench, "review_detail", "th-1", json!({ "round_id": snap["reviews"]["items"][0]["id"] })).await;
+
+    // One reviewer down, then both; a synthesis that fails; a budget that runs out.
+    let bench = Bench::new(
+        settings(2),
+        Scripted::new().answer(1, Kind::Intake, new_task()).fail(1, Kind::Quick, "timeout").answer(2, Kind::Quick, quick("continue", "on_track", "正常")),
+    );
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    samples.keep("panel.partial", bench.snapshot("th-1"));
+    bench.models.replace(2, Kind::Quick, Err(Failure::new("auth", "401")));
+    talk.turn("继续", vec![said("改好了导入循环。")]).await;
+    samples.keep("panel.check-failed", bench.snapshot("th-1"));
+
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, quick("continue", "off_goal", "在做别的事"))
+        .answer(2, Kind::Quick, quick("continue", "off_goal", "和目标无关"))
+        .answer(1, Kind::Review, strict_review())
+        .answer(2, Kind::Review, mild_review())
+        .fail(1, Kind::Synthesis, "timeout")
+        .fail(2, Kind::Synthesis, "refused");
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("我顺手把查询也优化了，改了三个索引。")]).await;
+    let snap = bench.snapshot("th-1");
+    samples.keep("panel.synthesis-failed", snap.clone());
+    samples.panel("review-detail.side-by-side", &bench, "review_detail", "th-1", json!({ "round_id": snap["reviews"]["items"][0]["id"] })).await;
+
+    let mut capped = settings(1);
+    capped.thread_budget_usd = Some(0.02);
+    let bench = Bench::new(capped, Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    talk.turn("继续", vec![said("改好了导入循环。")]).await;
+    samples.keep("panel.budget-thread", bench.snapshot("th-1"));
+    samples.panel("convene.refused", &bench, "convene", "th-1", json!({})).await;
+
+    // Asking the reviewers, and a review on request with one reviewer.
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "正常"))
+        .answer(1, Kind::Answer, json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] }))
+        .answer(2, Kind::Answer, json!({ "answer": "建议按文件哈希记录进度。", "caveats": [] }))
+        .answer(1, Kind::AnswerSynthesis, json!({ "differences": ["一家按文件名，一家按哈希"], "agree": false, "answer": "两种都可行；按哈希更稳，按文件名更简单。", "caveats": ["没看到表结构"] }))
+        .answer(1, Kind::Review, strict_review())
+        .fail(2, Kind::Review, "rate_limited");
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    samples.panel("ask.accepted", &bench, "ask", "th-1", json!({ "question": "游标表够不够用？" })).await;
+    samples.keep("panel.ask-done", bench.snapshot("th-1"));
+    samples.panel("convene.started", &bench, "convene", "th-1", json!({ "focus": "重点看并发导入" })).await;
+    samples.keep("panel.review-single", bench.snapshot("th-1"));
+    bench.models.replace(1, Kind::Answer, Err(Failure::new("server", "500")));
+    bench.models.replace(2, Kind::Answer, Err(Failure::new("server", "500")));
+    bench.panel("ask", "th-1", json!({ "question": "还有别的风险吗？" })).await.unwrap();
+    samples.keep("panel.ask-failed", bench.snapshot("th-1"));
+
+    // A reviewer proposes another goal than the one the user confirmed.
+    let models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up()).answer(
+        1,
+        Kind::Quick,
+        quick("continue", "on_track", "在按目标实现导入"),
+    );
+    let bench = Bench::new(settings(1), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    bench.panel("edit_goal", "th-1", json!({ "goal": "订单导入支持断点续传", "constraints": [], "acceptance": [] })).await.unwrap();
+    let moved = json!({ "state": { "goal_change": "replaced", "goal_text": "把订单导入改成后台任务队列", "goal_basis": "用户在第 2 轮说要改成队列" } });
+    bench.models.replace(1, Kind::Quick, Ok(and(quick("continue", "on_track", "按新的要求在做"), moved)));
+    talk.turn("算了，改成后台队列来做", vec![said("好，我改成队列。")]).await;
+    samples.keep("panel.goal-change", bench.snapshot("th-1"));
+
+    // Conversations that are not supervised, each for its own reason.
+    let bench = Bench::new(Settings::default(), Scripted::new());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("好的。")]).await;
+    samples.keep("panel.unconfigured", bench.snapshot("th-1"));
+    samples.keep("home.overview-new", and(bench.call("home.overview", json!({ "args": {}, "host": {} })).await.unwrap(), json!({ "ok": true })));
+    samples.keep("home.settings-new", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
+
+    let mut private = settings(2);
+    private.excluded_dirs = vec!["/work/secret".to_string()];
+    let bench = Bench::new(private, Scripted::new());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.cwd = Some("/work/secret".to_string());
+    talk.turn("把工资表导出来", vec![said("导出好了。")]).await;
+    samples.keep("panel.excluded", bench.snapshot("th-1"));
+    let mut child = Talk::new(&bench, "th-2");
+    child.origin = ThreadOrigin::SubAgent;
+    child.turn("查一下导入的代码在哪", vec![said("在 import.rs。")]).await;
+    samples.keep("panel.sub-agent", bench.snapshot("th-2"));
+    bench.history.fail("th-3", "no_codex");
+    bench.hook("th-3", HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false }).await;
+    samples.keep("panel.unreadable", bench.snapshot("th-3"));
+
+    let bench = Bench::new(settings(1), Scripted::new());
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.created_at_ms = now_ms() - 7 * 24 * 3600 * 1000;
+    talk.turns.push(Turn {
+        id: "turn-1".into(),
+        started_at_ms: Some(talk.created_at_ms),
+        items: vec![user("先看看导入代码"), said("看过了。")],
+        ..Default::default()
+    });
+    talk.turn("给订单导入加断点续传", vec![said("好的。")]).await;
+    samples.keep("panel.undecided", bench.snapshot("th-1"));
+    samples.panel("supervise.started", &bench, "supervise", "th-1", json!({})).await;
+
+    // First-run setup, step by step: the key window saved a connection, the models are listed
+    // and chosen, the user agrees, and later one reviewer's address changes.
+    let bench = Bench::new(Settings::default(), Scripted::new());
+    bench.keys(&[1]);
+    let first = json!({ "supervisors": [{ "seat": 1, "kind": "anthropic", "base_url": "https://api.anthropic.com" }] });
+    samples.keep("connections.saved", and(bench.call("settings.connections", first).await.unwrap(), json!({ "ok": true })));
+    samples.keep("home.overview-needs-models", and(bench.call("home.overview", json!({ "args": {}, "host": {} })).await.unwrap(), json!({ "ok": true })));
+    let offered = |id: &str, name: &str| collab_providers::ModelInfo {
+        id: id.into(),
+        display_name: Some(name.into()),
+        context_tokens: Some(1_000_000),
+        max_output_tokens: Some(128_000),
+        deprecated: false,
+    };
+    let listed =
+        [offered("claude-opus-5-5", "Claude Opus 5.5"), offered("claude-sonnet-5-5", "Claude Sonnet 5.5"), offered("claude-haiku-5-5", "Claude Haiku 5.5")];
+    samples.keep("models.listed", and(crate::home::models_view(1, ProviderKind::Anthropic, &listed), json!({ "ok": true })));
+    let refused = crate::home::models_refused("auth", "401");
+    samples.keep("models.refused", json!({ "ok": false, "error": { "code": refused.code, "message": refused.message } }));
+    let chosen = json!({ "args": { "patch": { "supervisors": [{ "seat": 1, "fast_model": "claude-haiku-5-5", "strong_model": "claude-opus-5-5" }] } } });
+    samples.keep("settings-update.models-chosen", and(bench.call("home.settings_update", chosen).await.unwrap(), json!({ "ok": true })));
+    let agreed = json!({ "args": { "patch": {
+        "consent": { "agree": true, "include_existing_threads": false },
+        "intensity": "standard",
+        "auto_relay": true,
+        "auto_gate": false,
+        "daily_budget_usd": null
+    } } });
+    samples.keep("settings-update.agreed", and(bench.call("home.settings_update", agreed).await.unwrap(), json!({ "ok": true })));
+    bench.keys(&[2]);
+    let second = json!({ "supervisors": [{ "seat": 2, "kind": "open_ai_compatible", "base_url": "https://llm.example.com/v1" }] });
+    bench.call("settings.connections", second).await.unwrap();
+    let chosen = json!({ "args": { "patch": { "supervisors": [{ "seat": 2, "fast_model": "deepseek-chat", "strong_model": "deepseek-reasoner" }] } } });
+    bench.call("home.settings_update", chosen).await.unwrap();
+    samples.keep("home.settings-needs-consent", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传").await;
+    samples.keep("panel.consent-needed", bench.snapshot("th-1"));
+    let confirmed = bench.call("home.settings_update", json!({ "args": { "patch": { "consent_seat": 2 } } })).await.unwrap();
+    assert_eq!(confirmed["settings"]["supervisors"][1]["state"], "ready");
+    let refused = bench.call("home.settings_update", json!({ "args": { "patch": { "daily_budget_usd": "abc" } } })).await.unwrap_err();
+    samples.keep("settings-update.bad-value", json!({ "ok": false, "error": { "code": refused.code, "message": refused.message } }));
+
+    // Two reviewers behind one key must not be the same model twice.
+    let mut shared = settings(2);
+    shared.supervisors[1] = Supervisor {
+        seat: 2,
+        shares_seat1_connection: true,
+        fast_model: Some("claude-haiku-5-5".into()),
+        strong_model: Some("claude-sonnet-5-5".into()),
+        ..supervisor(1)
+    };
+    let bench = Bench::new(shared, Scripted::new());
+    bench.keys(&[1]);
+    let refused = bench
+        .call("home.settings_update", json!({ "args": { "patch": { "supervisors": [{ "seat": 2, "strong_model": "claude-opus-5-5" }] } } }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, "两个监督方选择了相同的模型。请选择不同的模型，或只保留一位监督方。");
+    samples.keep("settings-update.refused", json!({ "ok": false, "error": { "code": refused.code, "message": refused.message } }));
+    samples.keep("home.settings-shared-key", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
+
+    // Every sample of a panel says which conversation state it shows, and none carries a key.
+    for (name, value) in &samples.0 {
+        if name.starts_with("panel.") {
+            assert!(value["scope"].is_string() && value["version"].is_number(), "{name}: {value}");
+        }
+        let text = value.to_string();
+        assert!(!text.contains("api_key") && !text.contains("sk-"), "{name}");
+    }
+    assert_eq!(samples.0.len(), 62);
+    samples.write();
 }

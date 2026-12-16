@@ -1,0 +1,90 @@
+{
+  "settings": {
+    "setup_complete": true,
+    "consent": {
+      "agreed": true,
+      "agreed_at_ms": 1797432064757,
+      "include_existing_threads": false
+    },
+    "supervisors": [
+      {
+        "seat": 1,
+        "kind": "anthropic",
+        "kind_label": "Anthropic（Claude）",
+        "base_url": "https://api.anthropic.com",
+        "host": "api.anthropic.com",
+        "official": true,
+        "shares_seat1_connection": false,
+        "proxy": null,
+        "has_key": true,
+        "fast_model": "claude-haiku-5-5",
+        "strong_model": "claude-opus-5-5",
+        "consented_host": "api.anthropic.com",
+        "name": "Claude",
+        "state": "ready",
+        "recommended": {
+          "fast": "claude-haiku-5-5",
+          "strong": "claude-opus-5-5"
+        }
+      },
+      {
+        "seat": 2,
+        "kind": "open_ai_compatible",
+        "kind_label": "OpenAI 兼容接口",
+        "base_url": "https://llm.example.com/v1",
+        "host": "llm.example.com",
+        "official": false,
+        "shares_seat1_connection": false,
+        "proxy": null,
+        "has_key": true,
+        "fast_model": "deepseek-chat",
+        "strong_model": "deepseek-reasoner",
+        "consented_host": null,
+        "name": "DeepSeek",
+        "state": "needs_consent",
+        "recommended": null
+      }
+    ],
+    "same_strong_model": false,
+    "intensity": "standard",
+    "auto_relay": true,
+    "auto_gate": false,
+    "notify_every_relay": false,
+    "daily_budget_usd": null,
+    "thread_budget_usd": null,
+    "excluded_dirs": [],
+    "retention_days": 30,
+    "autostart": true,
+    "prices": [],
+    "price_table": [
+      {
+        "model": "claude-haiku-5-5",
+        "input_per_mtok": 0.1,
+        "output_per_mtok": 0.5,
+        "known": true
+      },
+      {
+        "model": "claude-opus-5-5",
+        "input_per_mtok": 4.0,
+        "output_per_mtok": 20.0,
+        "known": true
+      },
+      {
+        "model": "deepseek-chat",
+        "input_per_mtok": 10.0,
+        "output_per_mtok": 50.0,
+        "known": false,
+        "note": "没有这个模型的公开价格，暂按偏高的默认价估算，可以改成实际价格。"
+      },
+      {
+        "model": "deepseek-reasoner",
+        "input_per_mtok": 10.0,
+        "output_per_mtok": 50.0,
+        "known": false,
+        "note": "没有这个模型的公开价格，暂按偏高的默认价估算，可以改成实际价格。"
+      }
+    ],
+    "periodic_review_turns": 12
+  },
+  "ok": true
+}

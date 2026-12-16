@@ -8,6 +8,7 @@ use collab_core::review::Seat;
 use collab_core::settings::{Intensity, PriceOverride, ProviderKind, Settings, Supervisor};
 use collab_core::util::now_ms;
 use collab_ipc::{RpcError, pending};
+use collab_providers::ModelInfo;
 use collab_storage::s;
 use collab_supervision::model::reason_for;
 use serde::Deserialize;
@@ -390,19 +391,27 @@ pub(crate) async fn models(app: &App, params: &Value) -> Result<Value, RpcError>
     let seat = args(params).get("seat").and_then(Value::as_u64).unwrap_or(0) as Seat;
     let settings = app.store.settings().map_err(db)?;
     let Some(supervisor) = settings.supervisor(seat) else { return Err(RpcError::not_found("这个监督方还没有设置。")) };
-    let provider = app.provider(&settings, seat).map_err(|f| RpcError::new(&f.code, format!("连接失败：{}", connection_reason(&f.code, &f.message))))?;
-    let listed =
-        provider.list_models(LIST_TIMEOUT).await.map_err(|e| RpcError::new(e.code(), format!("连接失败：{}", connection_reason(e.code(), &e.to_string()))))?;
+    let provider = app.provider(&settings, seat).map_err(|f| models_refused(&f.code, &f.message))?;
+    let listed = provider.list_models(LIST_TIMEOUT).await.map_err(|e| models_refused(e.code(), &e.to_string()))?;
+    Ok(models_view(seat, supervisor.kind, &listed))
+}
+
+/// What the page gets for the two drop-downs of one reviewer. The recommended pair is only
+/// named when the service really offers those models.
+pub(crate) fn models_view(seat: Seat, kind: ProviderKind, listed: &[ModelInfo]) -> Value {
     let ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
     let pick = |wanted: &str| ids.iter().find(|id| **id == wanted || id.rsplit('/').next() == Some(wanted)).map(|id| id.to_string());
-    let recommended = pricing::recommended_models(supervisor.kind).map(|(fast, strong)| json!({ "fast": pick(fast), "strong": pick(strong) }));
+    let recommended = pricing::recommended_models(kind).map(|(fast, strong)| json!({ "fast": pick(fast), "strong": pick(strong) }));
     let models: Vec<Value> = listed
         .iter()
         .map(|m| json!({ "id": m.id, "display_name": m.display_name, "context_tokens": m.context_tokens, "max_output_tokens": m.max_output_tokens, "deprecated": m.deprecated }))
         .collect();
-    Ok(
-        json!({ "seat": seat, "count": models.len(), "status": format!("已连接，获取到 {} 个模型", models.len()), "models": models, "recommended": recommended }),
-    )
+    json!({ "seat": seat, "count": models.len(), "status": format!("已连接，获取到 {} 个模型", models.len()), "models": models, "recommended": recommended })
+}
+
+/// The answer of `models` when the service could not be asked.
+pub(crate) fn models_refused(code: &str, detail: &str) -> RpcError {
+    RpcError::new(code, format!("连接失败：{}", connection_reason(code, detail)))
 }
 
 /// `open_settings`: open the key window. It is a window of its own because what is typed into

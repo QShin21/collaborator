@@ -1,0 +1,150 @@
+{
+  "version": 17,
+  "now_ms": 1797432064655,
+  "setup_complete": true,
+  "known": true,
+  "scope": "ready",
+  "scope_note": "",
+  "title": "订单导入",
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "banners": [],
+  "top": {
+    "verdict": "on_track",
+    "label": "方向正常",
+    "turn": 1,
+    "reason": "正常",
+    "differs": false,
+    "from_review": null,
+    "stale": false,
+    "status": {
+      "code": "failed",
+      "turn": 2,
+      "text": "第 2 轮检查失败"
+    },
+    "stale_note": null
+  },
+  "decisions": [],
+  "goal": {
+    "text": "给订单导入加断点续传，重复导入不能产生重复行",
+    "version": 1,
+    "user_confirmed": false,
+    "source_turn": 1,
+    "constraints": [
+      {
+        "text": "不改现有表结构",
+        "user_confirmed": false
+      }
+    ],
+    "acceptance": [
+      {
+        "id": "A2",
+        "text": "中断后重跑不产生重复行",
+        "status": "unmet",
+        "evidence": "",
+        "user_confirmed": false
+      }
+    ],
+    "changed_turn": null,
+    "history": []
+  },
+  "goal_version": 1,
+  "progress": [],
+  "activity": {
+    "running": false,
+    "doing": null,
+    "since_ms": null,
+    "phases": [],
+    "not_started": 0,
+    "gate": null,
+    "working_on": null
+  },
+  "direction": {
+    "turn": 1,
+    "notes": [
+      {
+        "seat": 2,
+        "name": "Gemini",
+        "verdict": "on_track",
+        "label": "方向正常",
+        "reason": "正常"
+      }
+    ],
+    "failed": [
+      {
+        "seat": 1,
+        "name": "Claude",
+        "code": "timeout",
+        "reason": "连接超时"
+      }
+    ],
+    "differs": false,
+    "missing": [],
+    "concerns": [],
+    "blocking": [],
+    "review": null,
+    "partial_note": "本轮仅有 Gemini 的检查结果，Claude 连接超时。",
+    "stale": false
+  },
+  "advice": {
+    "items": [],
+    "rework": [],
+    "last_relay": null
+  },
+  "plans": {
+    "state": "none",
+    "proposal_round": null,
+    "compare_round": null,
+    "summary": null,
+    "points": null
+  },
+  "reviews": {
+    "count": 0,
+    "items": []
+  },
+  "ask": null,
+  "usage": {
+    "thread_usd": 0.045,
+    "thread_cap_usd": null,
+    "today_usd": 0.045,
+    "daily_cap_usd": null,
+    "by_seat": [
+      {
+        "seat": 1,
+        "name": "Claude",
+        "tokens": 2200,
+        "cost_usd": 0.03,
+        "calls": 4
+      },
+      {
+        "seat": 2,
+        "name": "Gemini",
+        "tokens": 1100,
+        "cost_usd": 0.015,
+        "calls": 2
+      }
+    ]
+  },
+  "check_failed": {
+    "turn": 2,
+    "code": "timeout",
+    "note": "第 2 轮已记录，暂时无法完成检查。",
+    "last_done": 1
+  },
+  "held_back": null,
+  "turns_seen": 2,
+  "send_from_turn": 1,
+  "events": 4,
+  "last_event_ms": 1797432064652,
+  "paused": false,
+  "auto_relay": true,
+  "auto_gate": false
+}

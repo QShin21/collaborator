@@ -1,0 +1,29 @@
+{
+  "version": -1,
+  "now_ms": 1797432064572,
+  "setup_complete": true,
+  "known": false,
+  "scope": "ready",
+  "scope_note": "",
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "banners": [],
+  "top": {
+    "verdict": null,
+    "label": "还没有判断",
+    "status": {
+      "code": "no_content",
+      "text": ""
+    }
+  },
+  "events": 0,
+  "paused": false
+}

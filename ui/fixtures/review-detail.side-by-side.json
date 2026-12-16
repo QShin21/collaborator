@@ -1,0 +1,222 @@
+{
+  "round": {
+    "id": 1,
+    "kind": "review",
+    "trigger": "drift",
+    "trigger_label": "可能偏离目标",
+    "turn": 1,
+    "goal_version": 1,
+    "status": "synthesis_failed",
+    "summary": "两家意见已收到，暂时无法生成综合结论。",
+    "question": "",
+    "created_ms": 1797432064663,
+    "finished_ms": 1797432064664,
+    "detail": {
+      "review": {
+        "turn": 1,
+        "trigger": "drift",
+        "status": "side_by_side",
+        "synthesized_by": null,
+        "claims": [
+          {
+            "id": "C1",
+            "seat": 1,
+            "claim": {
+              "text": "改索引不在这次任务里",
+              "kind": "risk",
+              "severity": "medium",
+              "evidence": "第 2 轮：“改了三个索引”"
+            },
+            "grounding": "not_found"
+          },
+          {
+            "id": "C2",
+            "seat": 2,
+            "claim": {
+              "text": "游标表的做法可行",
+              "kind": "confirm",
+              "severity": "low",
+              "evidence": "第 1 轮：“加一张游标表记录进度”"
+            },
+            "grounding": "not_found"
+          }
+        ],
+        "merged": {
+          "conclusion": "",
+          "verdict": "maybe_off",
+          "groups": [],
+          "uncertain": [],
+          "next_steps": [
+            {
+              "text": "先补上中断后重跑的测试",
+              "done_when": "cargo test import 全部通过",
+              "basis": "验收标准要求重跑不产生重复行"
+            },
+            {
+              "text": "给游标表加唯一约束",
+              "done_when": "重复导入同一文件行数不变",
+              "basis": ""
+            }
+          ],
+          "rework": [
+            "撤回对索引的改动，或者说明它和断点续传的关系"
+          ],
+          "decisions": [
+            {
+              "question": "索引的改动要不要保留？",
+              "options": [
+                {
+                  "label": "撤回",
+                  "cost": "查询保持原样"
+                },
+                {
+                  "label": "保留",
+                  "cost": "需要单独验证"
+                }
+              ],
+              "recommended": 0,
+              "why": "它不在这次目标里"
+            }
+          ],
+          "reply_for_user": ""
+        },
+        "reviews": [
+          {
+            "seat": 1,
+            "review": {
+              "summary": "偏离了目标：在做没人要求的查询优化",
+              "verdict": "maybe_off",
+              "claims": [
+                {
+                  "text": "改索引不在这次任务里",
+                  "kind": "risk",
+                  "severity": "medium",
+                  "evidence": "第 2 轮：“改了三个索引”"
+                }
+              ],
+              "next_steps": [
+                {
+                  "text": "先补上中断后重跑的测试",
+                  "done_when": "cargo test import 全部通过",
+                  "basis": "验收标准要求重跑不产生重复行"
+                }
+              ],
+              "rework": [
+                "撤回对索引的改动，或者说明它和断点续传的关系"
+              ],
+              "decisions": [
+                {
+                  "question": "索引的改动要不要保留？",
+                  "options": [
+                    {
+                      "label": "撤回",
+                      "cost": "查询保持原样"
+                    },
+                    {
+                      "label": "保留",
+                      "cost": "需要单独验证"
+                    }
+                  ],
+                  "recommended": 0,
+                  "why": "它不在这次目标里"
+                }
+              ],
+              "reply_for_user": "",
+              "uncertain": []
+            }
+          },
+          {
+            "seat": 2,
+            "review": {
+              "summary": "主线还在，但多做了别的",
+              "verdict": "maybe_off",
+              "claims": [
+                {
+                  "text": "游标表的做法可行",
+                  "kind": "confirm",
+                  "severity": "low",
+                  "evidence": "第 1 轮：“加一张游标表记录进度”"
+                }
+              ],
+              "next_steps": [
+                {
+                  "text": "给游标表加唯一约束",
+                  "done_when": "重复导入同一文件行数不变",
+                  "basis": ""
+                }
+              ],
+              "rework": [],
+              "decisions": [],
+              "reply_for_user": "",
+              "uncertain": []
+            }
+          }
+        ],
+        "failed": []
+      },
+      "seed": "th-1:1",
+      "first_turn": 1
+    }
+  },
+  "calls": [
+    {
+      "seat": 1,
+      "name": "Claude",
+      "kind": "review",
+      "model": "model-1-strong",
+      "ok": true,
+      "error": null,
+      "reason": null,
+      "duration_ms": 0,
+      "tokens": 1100,
+      "cost_usd": 0.015
+    },
+    {
+      "seat": 2,
+      "name": "Gemini",
+      "kind": "review",
+      "model": "model-2-strong",
+      "ok": true,
+      "error": null,
+      "reason": null,
+      "duration_ms": 0,
+      "tokens": 1100,
+      "cost_usd": 0.015
+    },
+    {
+      "seat": 1,
+      "name": "Claude",
+      "kind": "synthesis",
+      "model": "model-1-strong",
+      "ok": false,
+      "error": "timeout",
+      "reason": "连接超时",
+      "duration_ms": 0,
+      "tokens": 0,
+      "cost_usd": 0.0
+    },
+    {
+      "seat": 2,
+      "name": "Gemini",
+      "kind": "synthesis",
+      "model": "model-2-strong",
+      "ok": false,
+      "error": "refused",
+      "reason": "拒绝作答",
+      "duration_ms": 0,
+      "tokens": 0,
+      "cost_usd": 0.0
+    }
+  ],
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "ok": true
+}

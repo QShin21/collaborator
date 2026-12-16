@@ -1,0 +1,25 @@
+{
+  "settings": {
+    "setup_complete": false,
+    "consent": {
+      "agreed": false,
+      "agreed_at_ms": null,
+      "include_existing_threads": false
+    },
+    "supervisors": [],
+    "same_strong_model": false,
+    "intensity": "standard",
+    "auto_relay": true,
+    "auto_gate": false,
+    "notify_every_relay": false,
+    "daily_budget_usd": null,
+    "thread_budget_usd": null,
+    "excluded_dirs": [],
+    "retention_days": 30,
+    "autostart": true,
+    "prices": [],
+    "price_table": [],
+    "periodic_review_turns": 12
+  },
+  "ok": true
+}

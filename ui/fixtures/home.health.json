@@ -1,0 +1,60 @@
+{
+  "app_version": "0.1.0",
+  "protocol": 1,
+  "pid": 4242,
+  "started_ms": 1797432064572,
+  "now_ms": 1797432064614,
+  "data_dir": "C:\\Users\\me\\AppData\\Local\\Collaborator",
+  "database": {
+    "threads": 1,
+    "bytes": 114688,
+    "schema": 1
+  },
+  "pending_events": 0,
+  "last_event_ms": 1797432064600,
+  "host": {
+    "codex_path": null,
+    "codex_home": null,
+    "client_version": null
+  },
+  "setup_complete": true,
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude",
+      "ready": true,
+      "has_key": true
+    },
+    {
+      "seat": 2,
+      "name": "Gemini",
+      "ready": true,
+      "has_key": true
+    }
+  ],
+  "active_supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "history": {
+    "ok": true,
+    "code": null,
+    "reason": null
+  },
+  "budget": {
+    "today_usd": 0.18,
+    "daily_cap_usd": null,
+    "used_up": false
+  },
+  "budget_note": null,
+  "autostart": true,
+  "jobs_waiting": false,
+  "unfinished_rounds": 0,
+  "ok": true
+}

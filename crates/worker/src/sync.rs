@@ -180,7 +180,7 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
             Err(failure) => {
                 collab_platform::warn!("the conversation's directory could not be learned: {} {}", failure.code, failure.message);
                 save_extra(app, &mut thread, |extra| extra.history_error = Some(failure.code.clone()));
-                return if last_try { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
+                return if last_try || !worth_retrying(&failure.code, &thread) { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
             }
         }
     }
@@ -190,8 +190,7 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
         Err(failure) => {
             collab_platform::warn!("history could not be read: {} {}", failure.code, failure.message);
             save_extra(app, &mut thread, |extra| extra.history_error = Some(failure.code.clone()));
-            // A conversation the host has only just opened may not be on record yet.
-            return if last_try || thread.extra.active_turn.is_none() { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
+            return if last_try || !worth_retrying(&failure.code, &thread) { Prepared::Idle(Scope::Unreadable) } else { Prepared::Retry };
         }
     };
     // What an event announced must have reached the history before anything is sent: a message
@@ -231,6 +230,12 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
         return Prepared::Idle(Scope::Paused);
     }
     Prepared::Ready(Box::new(ctx))
+}
+
+/// A conversation the host has only just opened may not be on record yet, so a failed read is
+/// tried again while a turn is running. A missing `codex` does not appear by waiting.
+fn worth_retrying(code: &str, thread: &ThreadRow) -> bool {
+    thread.extra.active_turn.is_some() && !matches!(code, "no_codex" | "spawn")
 }
 
 /// Whether the newest event says a turn ended with words the history does not have yet.

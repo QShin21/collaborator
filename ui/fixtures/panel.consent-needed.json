@@ -1,0 +1,88 @@
+{
+  "version": 4,
+  "now_ms": 1797432064761,
+  "setup_complete": true,
+  "known": true,
+  "scope": "ready",
+  "scope_note": "",
+  "title": "订单导入",
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    }
+  ],
+  "banners": [
+    {
+      "code": "consent_needed",
+      "seat": 2,
+      "text": "DeepSeek 的服务地址改过，确认发送范围之前不会向它发送对话。",
+      "action": "confirm_scope",
+      "action_label": "去确认"
+    }
+  ],
+  "top": {
+    "verdict": null,
+    "label": "还没有判断",
+    "status": {
+      "code": "idle",
+      "text": ""
+    },
+    "stale_note": null
+  },
+  "decisions": [],
+  "goal": null,
+  "goal_version": 0,
+  "progress": [],
+  "activity": {
+    "running": true,
+    "doing": null,
+    "since_ms": 1797432064758,
+    "phases": [],
+    "not_started": 0,
+    "gate": null,
+    "working_on": null
+  },
+  "direction": null,
+  "advice": {
+    "items": [],
+    "rework": [],
+    "last_relay": null
+  },
+  "plans": {
+    "state": "none",
+    "proposal_round": null,
+    "compare_round": null,
+    "summary": null,
+    "points": null
+  },
+  "reviews": {
+    "count": 0,
+    "items": []
+  },
+  "ask": null,
+  "usage": {
+    "thread_usd": 0.0,
+    "thread_cap_usd": null,
+    "today_usd": 0.0,
+    "daily_cap_usd": null,
+    "by_seat": [
+      {
+        "seat": 1,
+        "name": "Claude",
+        "tokens": 0,
+        "cost_usd": 0.0,
+        "calls": 1
+      }
+    ]
+  },
+  "check_failed": null,
+  "held_back": null,
+  "turns_seen": 1,
+  "send_from_turn": 1,
+  "events": 1,
+  "last_event_ms": 1797432064758,
+  "paused": false,
+  "auto_relay": true,
+  "auto_gate": false
+}

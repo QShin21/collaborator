@@ -1,0 +1,56 @@
+{
+  "page": "home",
+  "now_ms": 1797432064757,
+  "setup_complete": false,
+  "settings": {
+    "setup_complete": false,
+    "consent": {
+      "agreed": false,
+      "agreed_at_ms": null,
+      "include_existing_threads": false
+    },
+    "supervisors": [
+      {
+        "seat": 1,
+        "kind": "anthropic",
+        "kind_label": "Anthropic（Claude）",
+        "base_url": "https://api.anthropic.com",
+        "host": "api.anthropic.com",
+        "official": true,
+        "shares_seat1_connection": false,
+        "proxy": null,
+        "has_key": true,
+        "fast_model": null,
+        "strong_model": null,
+        "consented_host": null,
+        "name": "监督方 1",
+        "state": "needs_models",
+        "recommended": {
+          "fast": "claude-haiku-5-5",
+          "strong": "claude-opus-5-5"
+        }
+      }
+    ],
+    "same_strong_model": false,
+    "intensity": "standard",
+    "auto_relay": true,
+    "auto_gate": false,
+    "notify_every_relay": false,
+    "daily_budget_usd": null,
+    "thread_budget_usd": null,
+    "excluded_dirs": [],
+    "retention_days": 30,
+    "autostart": true,
+    "prices": [],
+    "price_table": [],
+    "periodic_review_turns": 12
+  },
+  "threads": [],
+  "budget": {
+    "today_usd": 0.0,
+    "daily_cap_usd": null,
+    "used_up": false
+  },
+  "last_event_ms": null,
+  "ok": true
+}

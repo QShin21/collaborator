@@ -1,0 +1,149 @@
+{
+  "round": {
+    "id": 2,
+    "kind": "compare",
+    "trigger": "plan",
+    "trigger_label": "方案对比",
+    "turn": 1,
+    "goal_version": 1,
+    "status": "done",
+    "summary": "对照各方的独立方案，看了 1 个决策点",
+    "question": "",
+    "created_ms": 1797432064630,
+    "finished_ms": 1797432064631,
+    "detail": {
+      "compared": {
+        "turn": 1,
+        "points": [
+          {
+            "question": "进度记在哪里？",
+            "gpt": "记在内存里",
+            "point_ids": [
+              "P1",
+              "P2"
+            ],
+            "recommendation": "记在游标表里",
+            "reason": "进程重启后内存里的进度就没了"
+          }
+        ],
+        "entries": [
+          {
+            "id": "P1",
+            "seat": 1,
+            "point": {
+              "question": "进度记在哪里？",
+              "choice": "数据库里的游标表",
+              "why": "重启后还在",
+              "alternatives": "内存"
+            }
+          },
+          {
+            "id": "P2",
+            "seat": 2,
+            "point": {
+              "question": "进度记在哪里？",
+              "choice": "数据库里的游标表",
+              "why": "重启后还在",
+              "alternatives": "内存"
+            }
+          }
+        ],
+        "decisions": [
+          {
+            "question": "进度记在哪里？",
+            "options": [
+              {
+                "label": "游标表",
+                "cost": "多一张表"
+              },
+              {
+                "label": "内存",
+                "cost": "重启后丢失"
+              }
+            ],
+            "recommended": 0,
+            "why": "要求中断后能续上"
+          }
+        ],
+        "by": 1
+      },
+      "proposals": [
+        {
+          "seat": 1,
+          "proposal": {
+            "approach": "用游标表记录每个文件导到哪一行",
+            "points": [
+              {
+                "question": "进度记在哪里？",
+                "choice": "数据库里的游标表",
+                "why": "重启后还在",
+                "alternatives": "内存"
+              }
+            ],
+            "steps": [
+              "建游标表",
+              "改导入循环"
+            ],
+            "risks": [
+              "并发导入"
+            ],
+            "acceptance": [
+              "中断后重跑行数不变"
+            ],
+            "questions": []
+          }
+        },
+        {
+          "seat": 2,
+          "proposal": {
+            "approach": "按文件哈希去重，再记录偏移量",
+            "points": [
+              {
+                "question": "进度记在哪里？",
+                "choice": "数据库里的游标表",
+                "why": "重启后还在",
+                "alternatives": "内存"
+              }
+            ],
+            "steps": [
+              "建游标表",
+              "改导入循环"
+            ],
+            "risks": [
+              "并发导入"
+            ],
+            "acceptance": [
+              "中断后重跑行数不变"
+            ],
+            "questions": []
+          }
+        }
+      ]
+    }
+  },
+  "calls": [
+    {
+      "seat": 1,
+      "name": "Claude",
+      "kind": "compare",
+      "model": "model-1-strong",
+      "ok": true,
+      "error": null,
+      "reason": null,
+      "duration_ms": 0,
+      "tokens": 1100,
+      "cost_usd": 0.015
+    }
+  ],
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "ok": true
+}

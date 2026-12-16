@@ -1,0 +1,135 @@
+{
+  "version": 14,
+  "now_ms": 1797432064681,
+  "setup_complete": true,
+  "known": true,
+  "scope": "ready",
+  "scope_note": "",
+  "title": "订单导入",
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    }
+  ],
+  "banners": [
+    {
+      "code": "budget_thread",
+      "text": "这条对话的评审预算已用完。调高对话预算后可继续检查。",
+      "action": "raise_budget",
+      "action_label": "调高上限"
+    }
+  ],
+  "top": {
+    "verdict": "on_track",
+    "label": "方向正常",
+    "turn": 1,
+    "reason": "正常",
+    "differs": false,
+    "from_review": null,
+    "stale": false,
+    "status": {
+      "code": "checked",
+      "turn": 1,
+      "at_ms": 1797432064671,
+      "text": "第 1 轮已检查 22:41"
+    },
+    "stale_note": null
+  },
+  "decisions": [],
+  "goal": {
+    "text": "给订单导入加断点续传，重复导入不能产生重复行",
+    "version": 1,
+    "user_confirmed": false,
+    "source_turn": 1,
+    "constraints": [
+      {
+        "text": "不改现有表结构",
+        "user_confirmed": false
+      }
+    ],
+    "acceptance": [
+      {
+        "id": "A2",
+        "text": "中断后重跑不产生重复行",
+        "status": "unmet",
+        "evidence": "",
+        "user_confirmed": false
+      }
+    ],
+    "changed_turn": null,
+    "history": []
+  },
+  "goal_version": 1,
+  "progress": [],
+  "activity": {
+    "running": false,
+    "doing": null,
+    "since_ms": null,
+    "phases": [],
+    "not_started": 0,
+    "gate": null,
+    "working_on": null
+  },
+  "direction": {
+    "turn": 1,
+    "notes": [
+      {
+        "seat": 1,
+        "name": "Claude",
+        "verdict": "on_track",
+        "label": "方向正常",
+        "reason": "正常"
+      }
+    ],
+    "failed": [],
+    "differs": false,
+    "missing": [],
+    "concerns": [],
+    "blocking": [],
+    "review": null,
+    "partial_note": null,
+    "stale": false
+  },
+  "advice": {
+    "items": [],
+    "rework": [],
+    "last_relay": null
+  },
+  "plans": {
+    "state": "none",
+    "proposal_round": null,
+    "compare_round": null,
+    "summary": null,
+    "points": null
+  },
+  "reviews": {
+    "count": 0,
+    "items": []
+  },
+  "ask": null,
+  "usage": {
+    "thread_usd": 0.03,
+    "thread_cap_usd": 0.02,
+    "today_usd": 0.03,
+    "daily_cap_usd": null,
+    "by_seat": [
+      {
+        "seat": 1,
+        "name": "Claude",
+        "tokens": 2200,
+        "cost_usd": 0.03,
+        "calls": 2
+      }
+    ]
+  },
+  "check_failed": null,
+  "held_back": "budget_thread",
+  "turns_seen": 2,
+  "send_from_turn": 1,
+  "events": 4,
+  "last_event_ms": 1797432064677,
+  "paused": false,
+  "auto_relay": true,
+  "auto_gate": false
+}

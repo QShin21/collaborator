@@ -1,0 +1,7 @@
+{
+  "ok": false,
+  "error": {
+    "code": "bad_token",
+    "message": "没能确认这个面板对应哪条对话，所以不显示任何内容。"
+  }
+}

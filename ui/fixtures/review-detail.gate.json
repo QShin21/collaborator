@@ -1,0 +1,33 @@
+{
+  "round": {
+    "id": 1,
+    "kind": "gate",
+    "trigger": "gate",
+    "trigger_label": "自动把关",
+    "turn": 1,
+    "goal_version": 1,
+    "status": "done",
+    "summary": "测试 resume_twice 还在失败",
+    "question": "",
+    "created_ms": 1797432064640,
+    "finished_ms": 1797432064640,
+    "detail": {
+      "text": "独立评审认为这一轮还不能结束：\n1. 测试 resume_twice 还在失败。\n请先处理上面的问题再结束。如果你认为评审有误，说明理由后继续。",
+      "blocking": [
+        "测试 resume_twice 还在失败"
+      ]
+    }
+  },
+  "calls": [],
+  "supervisors": [
+    {
+      "seat": 1,
+      "name": "Claude"
+    },
+    {
+      "seat": 2,
+      "name": "Gemini"
+    }
+  ],
+  "ok": true
+}

@@ -1,0 +1,19 @@
+{
+  "items": [
+    {
+      "id": 1,
+      "kind": "review",
+      "trigger": "drift",
+      "trigger_label": "可能偏离目标",
+      "turn": 2,
+      "goal_version": 1,
+      "status": "done",
+      "summary": "方向偏了：这一轮在优化查询，而目标是断点续传",
+      "question": "",
+      "created_ms": 1797432064590,
+      "finished_ms": 1797432064592
+    }
+  ],
+  "more": false,
+  "ok": true
+}

@@ -1,0 +1,7 @@
+{
+  "ok": false,
+  "error": {
+    "code": "budget_thread",
+    "message": "这条对话的评审预算已用完。调高对话预算后可继续检查。"
+  }
+}

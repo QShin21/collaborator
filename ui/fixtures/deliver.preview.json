@@ -1,0 +1,5 @@
+{
+  "text": "【来自 Collaborator 的建议】\n下一步建议：先补上中断后重跑的测试。\n做到的标准：cargo test import 全部通过。\n依据：验收标准要求重跑不产生重复行。",
+  "state": null,
+  "ok": true
+}

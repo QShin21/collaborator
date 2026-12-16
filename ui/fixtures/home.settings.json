@@ -1,0 +1,91 @@
+{
+  "settings": {
+    "setup_complete": true,
+    "consent": {
+      "agreed": true,
+      "agreed_at_ms": 1797432004571,
+      "include_existing_threads": false
+    },
+    "supervisors": [
+      {
+        "seat": 1,
+        "kind": "anthropic",
+        "kind_label": "Anthropic（Claude）",
+        "base_url": "https://api.anthropic.com",
+        "host": "api.anthropic.com",
+        "official": true,
+        "shares_seat1_connection": false,
+        "proxy": null,
+        "has_key": true,
+        "fast_model": "claude-haiku-5-5",
+        "strong_model": "claude-opus-5-5",
+        "consented_host": "api.anthropic.com",
+        "name": "Claude",
+        "state": "ready",
+        "recommended": {
+          "fast": "claude-haiku-5-5",
+          "strong": "claude-opus-5-5"
+        }
+      },
+      {
+        "seat": 2,
+        "kind": "gemini",
+        "kind_label": "Google（Gemini）",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "host": "generativelanguage.googleapis.com",
+        "official": true,
+        "shares_seat1_connection": false,
+        "proxy": null,
+        "has_key": true,
+        "fast_model": "gemini-4-hydrogen",
+        "strong_model": "gemini-4-carbon",
+        "consented_host": "generativelanguage.googleapis.com",
+        "name": "Gemini",
+        "state": "ready",
+        "recommended": {
+          "fast": "gemini-4-hydrogen",
+          "strong": "gemini-4-carbon"
+        }
+      }
+    ],
+    "same_strong_model": false,
+    "intensity": "standard",
+    "auto_relay": true,
+    "auto_gate": false,
+    "notify_every_relay": false,
+    "daily_budget_usd": null,
+    "thread_budget_usd": null,
+    "excluded_dirs": [],
+    "retention_days": 30,
+    "autostart": true,
+    "prices": [],
+    "price_table": [
+      {
+        "model": "claude-haiku-5-5",
+        "input_per_mtok": 0.1,
+        "output_per_mtok": 0.5,
+        "known": true
+      },
+      {
+        "model": "claude-opus-5-5",
+        "input_per_mtok": 4.0,
+        "output_per_mtok": 20.0,
+        "known": true
+      },
+      {
+        "model": "gemini-4-carbon",
+        "input_per_mtok": 4.0,
+        "output_per_mtok": 20.0,
+        "known": true
+      },
+      {
+        "model": "gemini-4-hydrogen",
+        "input_per_mtok": 1.5,
+        "output_per_mtok": 7.5,
+        "known": true
+      }
+    ],
+    "periodic_review_turns": 12
+  },
+  "ok": true
+}
