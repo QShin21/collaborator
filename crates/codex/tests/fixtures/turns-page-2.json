@@ -1,0 +1,78 @@
+{
+ "id": 7,
+ "result": {
+  "data": [
+   {
+    "id": "01a27d66-cfee-7233-ab24-8ab881a71064",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-cfee-7233-ab24-8ab881a71064",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-d02b-7251-aa1e-6f10d4ed5d43",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "第三轮：SLOW20000 这一轮会被打断",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400219693,
+      "completedAtMs": 1797400219693
+     }
+    ],
+    "itemsView": "full",
+    "status": "interrupted",
+    "error": null,
+    "startedAt": 1797400219,
+    "completedAt": 1797400220,
+    "durationMs": 1258,
+    "metadata": null
+   },
+   {
+    "id": "01a27d66-d4e1-7af3-ad01-393f565eecec",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-d4e1-7af3-ad01-393f565eecec",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-d53c-7cd1-925e-a3750b026454",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "第四轮：继续，先把失败的测试修好",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400220990,
+      "completedAtMs": 1797400220990
+     },
+     {
+      "type": "agentMessage",
+      "moderation": null,
+      "id": "msg_5",
+      "text": "这是假模型的回复。REPLY-5",
+      "phase": null,
+      "memoryCitation": null,
+      "delivery": null,
+      "questions": null,
+      "startedAtMs": 1797400221007,
+      "completedAtMs": 1797400221007
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400220,
+    "completedAt": 1797400221,
+    "durationMs": 157,
+    "metadata": null
+   }
+  ],
+  "itemsRevision": null,
+  "nextCursor": null,
+  "backwardsCursor": "{\"requestedThreadId\":\"01a27d66-cdc1-7da2-aee4-b7458b9fd2c2\",\"rolloutOrdinal\":28,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}"
+ }
+}

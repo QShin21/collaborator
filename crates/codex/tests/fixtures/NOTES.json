@@ -1,0 +1,63 @@
+{
+ "toolTurnStatus": "completed",
+ "spawnTurnStatus": "completed",
+ "threadsStartedDuringSpawn": [],
+ "hooksDuringSpawn": [
+  {
+   "event": "sessionStart",
+   "thread": "parent",
+   "status": "completed"
+  },
+  {
+   "event": "userPromptSubmit",
+   "thread": "parent",
+   "status": "completed"
+  },
+  {
+   "event": "userPromptSubmit",
+   "thread": "other",
+   "status": "completed"
+  },
+  {
+   "event": "stop",
+   "thread": "parent",
+   "status": "completed"
+  }
+ ],
+ "compact": "accepted",
+ "hookEventsByThread": {
+  "main": [
+   "SessionStart",
+   "UserPromptSubmit",
+   "Stop",
+   "UserPromptSubmit",
+   "Stop",
+   "UserPromptSubmit",
+   "Interrupt",
+   "UserPromptSubmit",
+   "Stop",
+   "UserPromptSubmit",
+   "Stop",
+   "PostCompact"
+  ],
+  "fork": [
+   "SessionStart",
+   "UserPromptSubmit",
+   "Stop"
+  ],
+  "parent": [
+   "SessionStart",
+   "UserPromptSubmit",
+   "Stop",
+   "UserPromptSubmit",
+   "Stop"
+  ]
+ },
+ "ids": {
+  "main": "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2",
+  "fork": "01a27d66-e2c3-7e70-9614-94f54d8eb9a8",
+  "parent": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+  "subagent": "01a27d66-e4bf-76c3-b27c-a62dfa904bf3"
+ },
+ "codexVersion": "0.178.0-alpha.5"
+}

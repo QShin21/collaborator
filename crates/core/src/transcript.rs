@@ -45,6 +45,11 @@ pub struct ThreadSnapshot {
     pub created_at_ms: Option<i64>,
     #[serde(default)]
     pub updated_at_ms: Option<i64>,
+    /// Where the host keeps the thread's record on disk, when it says.
+    #[serde(default)]
+    pub rollout_path: Option<String>,
+    /// The turns as the user counts them, oldest first. A turn the host recorded only to compact
+    /// the context is folded into the turn before it, so compaction never shifts the numbering.
     #[serde(default)]
     pub turns: Vec<Turn>,
 }
@@ -169,7 +174,10 @@ pub enum Item {
         questions: Vec<String>,
     },
     /// The assistant's published plan (not its private reasoning).
-    Plan { id: String, text: String },
+    Plan {
+        id: String,
+        text: String,
+    },
     Command {
         id: String,
         command: String,
@@ -201,11 +209,38 @@ pub enum Item {
         #[serde(default)]
         status: ExecStatus,
     },
-    WebSearch { id: String, query: String },
+    WebSearch {
+        id: String,
+        query: String,
+    },
+    /// The assistant started, messaged, waited for or closed sub-agents.
+    SubAgent {
+        id: String,
+        /// What it did, as the host names it: `spawnAgent`, `sendInput`, `wait`, `closeAgent`, …
+        action: String,
+        /// The task handed over, when the action carries one.
+        #[serde(default)]
+        prompt: Option<String>,
+        /// How many agents the action addressed.
+        #[serde(default)]
+        agents: u32,
+        #[serde(default)]
+        status: ExecStatus,
+    },
+    /// Text a hook put into the conversation, for example what Collaborator itself sent back.
+    HookPrompt {
+        id: String,
+        text: String,
+    },
     /// The host compacted earlier context at this point.
-    Compaction { id: String },
+    Compaction {
+        id: String,
+    },
     /// Anything else the host records. Only its type name is kept.
-    Other { id: String, type_name: String },
+    Other {
+        id: String,
+        type_name: String,
+    },
 }
 
 impl Item {
@@ -218,6 +253,8 @@ impl Item {
             | Item::FileChange { id, .. }
             | Item::ToolCall { id, .. }
             | Item::WebSearch { id, .. }
+            | Item::SubAgent { id, .. }
+            | Item::HookPrompt { id, .. }
             | Item::Compaction { id }
             | Item::Other { id, .. } => id,
         }
@@ -236,11 +273,7 @@ mod tests {
     fn final_answer_prefers_final_phase() {
         let turn = Turn {
             id: "t".into(),
-            items: vec![
-                msg("1", "working", MessagePhase::Commentary),
-                msg("2", "done", MessagePhase::Final),
-                msg("3", "late note", MessagePhase::Commentary),
-            ],
+            items: vec![msg("1", "working", MessagePhase::Commentary), msg("2", "done", MessagePhase::Final), msg("3", "late note", MessagePhase::Commentary)],
             ..Default::default()
         };
         assert_eq!(turn.final_answer(), Some("done"));
@@ -248,17 +281,9 @@ mod tests {
 
     #[test]
     fn final_answer_falls_back_to_last_message() {
-        let turn = Turn {
-            id: "t".into(),
-            items: vec![msg("1", "a", MessagePhase::Unknown), msg("2", "b", MessagePhase::Unknown)],
-            ..Default::default()
-        };
+        let turn = Turn { id: "t".into(), items: vec![msg("1", "a", MessagePhase::Unknown), msg("2", "b", MessagePhase::Unknown)], ..Default::default() };
         assert_eq!(turn.final_answer(), Some("b"));
-        let only_commentary = Turn {
-            id: "t".into(),
-            items: vec![msg("1", "still working", MessagePhase::Commentary)],
-            ..Default::default()
-        };
+        let only_commentary = Turn { id: "t".into(), items: vec![msg("1", "still working", MessagePhase::Commentary)], ..Default::default() };
         assert_eq!(only_commentary.final_answer(), Some("still working"));
     }
 

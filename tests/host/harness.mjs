@@ -8,13 +8,13 @@ import readline from 'node:readline';
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Start the stand-in model; resolves with { port, stop, requests() }. */
-export async function startFakeModel(dir, toolsDir) {
+export async function startFakeModel(dir, toolsDir, extraEnv = {}) {
   const portFile = path.join(dir, 'fake-model.port');
   const logFile = path.join(dir, 'fake-model.log');
   fs.rmSync(portFile, { force: true });
   fs.writeFileSync(logFile, '');
   const child = spawn(process.execPath, [path.join(toolsDir, 'fake-host-model.mjs')], {
-    env: { ...process.env, FAKE_PORT: '0', FAKE_PORTFILE: portFile, FAKE_LOG: logFile },
+    env: { ...process.env, FAKE_PORT: '0', FAKE_PORTFILE: portFile, FAKE_LOG: logFile, ...extraEnv },
     stdio: 'ignore',
   });
   for (let i = 0; i < 100 && !fs.existsSync(portFile); i++) await sleep(50);

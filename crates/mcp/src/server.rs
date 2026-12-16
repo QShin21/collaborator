@@ -166,7 +166,12 @@ async fn observe(relay: &Relay, args: &Value, host_thread: Option<String>) -> Va
         return json!({});
     };
     let name = event.name();
-    let envelope = HookEnvelope { thread_id, session_id, received_at_ms: now_ms(), delivery: Delivery::McpTool, event };
+    let agent_id = HookEvent::agent_id_of(args);
+    let envelope = HookEnvelope { thread_id, session_id, received_at_ms: now_ms(), delivery: Delivery::McpTool, agent_id, event };
+    if envelope.is_subagent() {
+        // A sub-agent the model started is not a conversation the user is having.
+        return json!({});
+    }
     relay.hook(&envelope).await.to_host_json(name)
 }
 
@@ -297,13 +302,17 @@ mod tests {
         let paths = Paths::at(tmp.path());
         let input = format!(
             concat!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"UserPromptSubmit","session_id":"sess-9","turn_id":"turn-1","prompt":"导入订单"}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"UserPromptSubmit","session_id":"th-A","turn_id":"turn-1","prompt":"导入订单"}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
                 "\n",
-                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"Stop","session_id":"sess-9","turn_id":"turn-1","last_assistant_message":"好了","stop_hook_active":false}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"Stop","session_id":"th-A","turn_id":"turn-1","last_assistant_message":"好了","stop_hook_active":false}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
                 "\n",
-                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"PostToolUse","session_id":"sess-9"}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"PostToolUse","session_id":"th-A"}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
                 "\n",
-                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"SessionStart","session_id":"sess-only","source":"startup","cwd":"${{cwd}}"}}}}}}"#,
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"SessionStart","session_id":"sess-only","agent_id":"${{agent_id}}","source":"startup","cwd":"${{cwd}}"}}}}}}"#,
+                "\n",
+                r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"UserPromptSubmit","session_id":"th-A","turn_id":"c-1","prompt":"子任务"}},"_meta":{{{m},"threadId":"th-child"}}}}}}"#,
+                "\n",
+                r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"observe","arguments":{{"event":"UserPromptSubmit","session_id":"th-A","agent_id":"th-child","turn_id":"c-2","prompt":"子任务"}},"_meta":{{{m},"threadId":"th-A"}}}}}}"#,
                 "\n",
             ),
             m = MODERN_META
@@ -321,7 +330,10 @@ mod tests {
         assert_eq!(hooks.len(), 3);
         let by_event = |e: &str| hooks.iter().find(|p| p["envelope"]["event"] == e).unwrap();
         assert_eq!(by_event("UserPromptSubmit")["envelope"]["thread_id"], "th-A");
-        assert_eq!(by_event("UserPromptSubmit")["envelope"]["session_id"], "sess-9");
+        assert_eq!(by_event("UserPromptSubmit")["envelope"]["session_id"], "th-A");
+        assert_eq!(answers["5"]["result"]["structuredContent"], json!({}), "a sub-agent's event (its session is its parent's) is answered and dropped");
+        assert_eq!(answers["6"]["result"]["structuredContent"], json!({}), "so is one the host marked with the agent's id");
+        assert!(hooks.iter().all(|p| p["envelope"]["turn_id"] != "c-1" && p["envelope"]["turn_id"] != "c-2"));
         assert_eq!(by_event("UserPromptSubmit")["host"]["client_version"], "0.178.0-alpha.5");
         assert_eq!(by_event("SessionStart")["envelope"]["thread_id"], "sess-only", "without a host stamp the session id stands in");
         assert_eq!(by_event("SessionStart")["envelope"]["cwd"], Value::Null, "an unfilled template is treated as missing");
@@ -389,7 +401,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::at(tmp.path());
         let input = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe","arguments":{"event":"Stop","session_id":"s","turn_id":"t"},"_meta":{"threadId":"th-Q"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"observe","arguments":{"event":"Stop","session_id":"th-Q","turn_id":"t"},"_meta":{"threadId":"th-Q"}}}"#,
             "\n",
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"collaborator_thread","arguments":{},"_meta":{"threadId":"th-Q"}}}"#,
             "\n",

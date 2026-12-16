@@ -51,10 +51,9 @@ async fn serve_connection<H: Handler>(stream: BoxStream, handler: Arc<H>) {
         }
         let response = match serde_json::from_str::<Request>(&line) {
             Err(e) => Response::err(0, RpcError::new("bad_request", format!("请求不是合法的 JSON：{e}"))),
-            Ok(request) if request.v != IPC_PROTOCOL_VERSION => Response::err(
-                request.id,
-                RpcError::new("version_mismatch", format!("后台进程使用协议 {IPC_PROTOCOL_VERSION}，请求使用协议 {}", request.v)),
-            ),
+            Ok(request) if request.v != IPC_PROTOCOL_VERSION => {
+                Response::err(request.id, RpcError::new("version_mismatch", format!("后台进程使用协议 {IPC_PROTOCOL_VERSION}，请求使用协议 {}", request.v)))
+            }
             Ok(request) => {
                 let id = request.id;
                 match handler.handle(request).await {

@@ -111,6 +111,9 @@ pub fn hooks_json(spec: &PluginSpec) -> Value {
             HookKind::McpTool => {
                 let mut input = serde_json::Map::new();
                 input.insert("event".into(), json!("${hook_event_name}"));
+                // Only fields the host always has for the event may be asked for: a template it
+                // cannot fill makes the whole hook fail. (That rules out `agent_id`, which exists
+                // only for sub-agents; those are recognised by their session id instead.)
                 input.insert("session_id".into(), json!("${session_id}"));
                 for field in fields {
                     input.insert((*field).into(), json!(format!("${{{field}}}")));
@@ -175,6 +178,7 @@ mod tests {
             assert_eq!(hook["tool"], "observe");
             assert_eq!(hook["input"]["event"], "${hook_event_name}");
             assert_eq!(hook["input"]["session_id"], "${session_id}");
+            assert!(hook["input"].get("agent_id").is_none(), "the host fails a hook whose template it cannot fill");
         }
         assert_eq!(map["UserPromptSubmit"][0]["hooks"][0]["input"]["prompt"], "${prompt}");
         assert_eq!(map["Stop"][0]["hooks"][0]["input"]["stop_hook_active"], "${stop_hook_active}");

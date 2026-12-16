@@ -1,0 +1,4 @@
+# Wide lines: this code is read on wide screens, and a call that fits on one line reads better
+# than the same call spread over six.
+max_width = 160
+use_small_heuristics = "Max"

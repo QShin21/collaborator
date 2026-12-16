@@ -1,0 +1,146 @@
+{
+ "id": 19,
+ "result": {
+  "data": [
+   {
+    "id": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+    "environments": null,
+    "extra": null,
+    "sessionId": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+    "forkedFromId": null,
+    "attachedToThreadId": null,
+    "parentThreadId": null,
+    "preview": "请 SPAWN_AGENT 分头去查",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "fake",
+    "model": "fake-gpt",
+    "reasoningEffort": null,
+    "createdAt": 1797400224,
+    "updatedAt": 1797400226,
+    "recencyAt": 1797400226,
+    "status": {
+     "type": "notLoaded"
+    },
+    "path": "/tmp/gate/codex-home/sessions/2026/12/16/rollout-2026-12-16T13-50-24-01a27d66-e413-7c11-aa62-a0cd474cbe67.jsonl",
+    "cwd": "/tmp/gate/work",
+    "cliVersion": "0.178.0-alpha.5",
+    "originator": "collaborator_tests",
+    "source": "vscode",
+    "canAcceptDirectInput": null,
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": null,
+    "daybreakEnabled": null,
+    "daybreakProgramPropagationEnrolled": null,
+    "turns": []
+   },
+   {
+    "id": "01a27d66-e2c3-7e70-9614-94f54d8eb9a8",
+    "environments": null,
+    "extra": null,
+    "sessionId": "01a27d66-e2c3-7e70-9614-94f54d8eb9a8",
+    "forkedFromId": null,
+    "attachedToThreadId": null,
+    "parentThreadId": null,
+    "preview": "第一轮：把导入改成支持断点续传",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "fake",
+    "model": "fake-gpt",
+    "reasoningEffort": null,
+    "createdAt": 1797400224,
+    "updatedAt": 1797400224,
+    "recencyAt": 1797400224,
+    "status": {
+     "type": "notLoaded"
+    },
+    "path": "/tmp/gate/codex-home/sessions/2026/12/16/rollout-2026-12-16T13-50-24-01a27d66-e2c3-7e70-9614-94f54d8eb9a8.jsonl",
+    "cwd": "/tmp/gate/work",
+    "cliVersion": "0.178.0-alpha.5",
+    "originator": "collaborator_tests",
+    "source": "vscode",
+    "canAcceptDirectInput": null,
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": null,
+    "daybreakEnabled": null,
+    "daybreakProgramPropagationEnrolled": null,
+    "turns": []
+   },
+   {
+    "id": "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2",
+    "environments": null,
+    "extra": null,
+    "sessionId": "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2",
+    "forkedFromId": null,
+    "attachedToThreadId": null,
+    "parentThreadId": null,
+    "preview": "第一轮：把导入改成支持断点续传",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "fake",
+    "model": "fake-gpt",
+    "reasoningEffort": null,
+    "createdAt": 1797400219,
+    "updatedAt": 1797400224,
+    "recencyAt": 1797400221,
+    "status": {
+     "type": "notLoaded"
+    },
+    "path": "/tmp/gate/codex-home/sessions/2026/12/16/rollout-2026-12-16T13-50-19-01a27d66-cdc1-7da2-aee4-b7458b9fd2c2.jsonl",
+    "cwd": "/tmp/gate/work",
+    "cliVersion": "0.178.0-alpha.5",
+    "originator": "collaborator_tests",
+    "source": "vscode",
+    "canAcceptDirectInput": null,
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": null,
+    "daybreakEnabled": null,
+    "daybreakProgramPropagationEnrolled": null,
+    "turns": []
+   }
+  ],
+  "readStates": {
+   "01a27d66-e2c3-7e70-9614-94f54d8eb9a8": {
+    "firstUnread": {
+     "type": "turn",
+     "turnId": "01a27d66-e2ea-7e61-b744-4e9397cec943"
+    },
+    "revision": "4418694f-fab0-4eeb-924e-98e75537daea"
+   },
+   "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2": {
+    "firstUnread": {
+     "type": "turn",
+     "turnId": "01a27d66-cdd3-7c81-855f-c1c20dc54cf9"
+    },
+    "revision": "d6722219-f884-4f15-9770-cabd7fb31f95"
+   },
+   "01a27d66-e413-7c11-aa62-a0cd474cbe67": {
+    "firstUnread": {
+     "type": "turn",
+     "turnId": "01a27d66-e41c-7711-a7c3-4dd8b6a3bf73"
+    },
+    "revision": "b65dfdd1-f942-49ad-86d5-56563c0402e5"
+   }
+  },
+  "nextCursor": null,
+  "backwardsCursor": "2026-12-16T05:50:24.788Z"
+ }
+}

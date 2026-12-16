@@ -16,10 +16,13 @@ const MAX_EVENT_TEXT: usize = 32_000;
 
 /// The `hook` method of the local protocol.
 pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
-    let envelope: HookEnvelope = serde_json::from_value(params.get("envelope").cloned().unwrap_or(Value::Null))
-        .map_err(|e| RpcError::bad_params(format!("事件格式不对：{e}")))?;
+    let envelope: HookEnvelope =
+        serde_json::from_value(params.get("envelope").cloned().unwrap_or(Value::Null)).map_err(|e| RpcError::bad_params(format!("事件格式不对：{e}")))?;
     if let Some(host) = params.get("host") {
         app.note_host(host);
+    }
+    if envelope.is_subagent() {
+        return Ok(json!({ "output": HookOutput::default() }));
     }
     let thread = record(app, &envelope)?;
     let output = answer(app, &envelope, &thread)?;
@@ -31,6 +34,9 @@ pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
 /// other; nothing is answered, because the host stopped waiting for an answer long ago.
 pub fn replay(app: &App, envelope: &HookEnvelope, host: &Value) -> Result<(), RpcError> {
     app.note_host(host);
+    if envelope.is_subagent() {
+        return Ok(());
+    }
     record(app, envelope)?;
     app.touch();
     Ok(())
@@ -145,14 +151,20 @@ mod tests {
     }
 
     fn params(thread: &str, at: i64, event: HookEvent) -> Value {
-        let envelope = HookEnvelope { thread_id: thread.into(), session_id: Some(thread.into()), received_at_ms: at, delivery: Delivery::McpTool, event };
+        let envelope =
+            HookEnvelope { thread_id: thread.into(), session_id: Some(thread.into()), received_at_ms: at, delivery: Delivery::McpTool, agent_id: None, event };
         json!({ "envelope": envelope, "host": { "codex_path": "/opt/codex", "codex_home": "/home/u/.codex", "client_version": "0.178.0" } })
     }
 
     #[test]
     fn events_register_the_thread_and_follow_the_running_turn() {
         let (app, _tmp) = app();
-        let start = HookEvent::SessionStart { source: "startup".into(), cwd: Some("/work/app".into()), model: Some("gpt-x".into()), transcript_path: Some("/h/s.jsonl".into()) };
+        let start = HookEvent::SessionStart {
+            source: "startup".into(),
+            cwd: Some("/work/app".into()),
+            model: Some("gpt-x".into()),
+            transcript_path: Some("/h/s.jsonl".into()),
+        };
         assert_eq!(hook(&app, &params("th-1", 100, start)).unwrap(), json!({ "output": {} }));
         hook(&app, &params("th-1", 200, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "把导入改成断点续传".into() })).unwrap();
         let thread = app.store.thread("th-1").unwrap().unwrap();
@@ -161,7 +173,8 @@ mod tests {
         assert_eq!(thread.extra.transcript_path.as_deref(), Some("/h/s.jsonl"));
         assert_eq!((thread.extra.active_turn.as_deref(), thread.extra.active_since_ms), (Some("turn-1"), Some(200)));
         assert_eq!(thread.send_from_turn, None, "nothing may be sent for a thread until consent decides");
-        hook(&app, &params("th-1", 300, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false })).unwrap();
+        hook(&app, &params("th-1", 300, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false }))
+            .unwrap();
         let thread = app.store.thread("th-1").unwrap().unwrap();
         assert_eq!(thread.extra.active_turn, None);
         let events = app.store.events("th-1", 10).unwrap();
@@ -181,7 +194,8 @@ mod tests {
         hook(&app, &params("th-1", 500, HookEvent::Interrupt { turn_id: "turn-2".into() })).unwrap();
         hook(&app, &params("th-1", 600, HookEvent::UserPromptSubmit { turn_id: "turn-3".into(), prompt: "接着做".into() })).unwrap();
         let shown = app.store.has_notice("th-1", "decision:1").unwrap();
-        let queued = |at, event| HookEnvelope { thread_id: "th-1".into(), session_id: None, received_at_ms: at, delivery: Delivery::Queue, event };
+        let queued =
+            |at, event| HookEnvelope { thread_id: "th-1".into(), session_id: None, received_at_ms: at, delivery: Delivery::Queue, agent_id: None, event };
         replay(&app, &queued(100, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "第一轮".into() }), &json!({})).unwrap();
         replay(&app, &queued(200, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: None, stop_hook_active: false }), &json!({})).unwrap();
         let thread = app.store.thread("th-1").unwrap().unwrap();
@@ -190,6 +204,31 @@ mod tests {
         assert_eq!(app.store.event_count("th-1").unwrap(), 4);
         assert_eq!(app.store.has_notice("th-1", "decision:1").unwrap(), shown, "a replayed event shows nothing and uses nothing up");
         assert_eq!(app.host().codex_path.as_deref(), Some("/opt/codex"), "an empty host record does not erase what is known");
+    }
+
+    #[test]
+    fn events_of_sub_agents_are_not_collected() {
+        let (app, _tmp) = app();
+        hook(&app, &params("parent", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "分头去查".into() })).unwrap();
+        // Over the MCP hook the sub-agent has its own thread id but its parent's session id.
+        let mut by_session = HookEnvelope {
+            thread_id: "child".into(),
+            session_id: Some("parent".into()),
+            received_at_ms: 2,
+            delivery: Delivery::McpTool,
+            agent_id: None,
+            event: HookEvent::UserPromptSubmit { turn_id: "c1".into(), prompt: "子任务".into() },
+        };
+        assert_eq!(hook(&app, &json!({ "envelope": by_session })).unwrap(), json!({ "output": {} }));
+        // Over the command hook the host names the agent.
+        by_session.session_id = None;
+        by_session.agent_id = Some("child".into());
+        by_session.delivery = Delivery::Queue;
+        replay(&app, &by_session, &json!({})).unwrap();
+        assert_eq!(app.store.thread_count().unwrap(), 1);
+        assert!(app.store.thread("child").unwrap().is_none());
+        assert_eq!(app.store.event_count("parent").unwrap(), 1, "nothing of the sub-agent lands on its parent");
+        assert_eq!(app.store.thread("parent").unwrap().unwrap().extra.active_turn.as_deref(), Some("t1"));
     }
 
     #[test]

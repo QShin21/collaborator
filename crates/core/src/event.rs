@@ -81,10 +81,9 @@ impl HookEvent {
                 model: str_field(args, "model"),
                 transcript_path: str_field(args, "transcript_path"),
             },
-            "UserPromptSubmit" => HookEvent::UserPromptSubmit {
-                turn_id: str_field(args, "turn_id").unwrap_or_default(),
-                prompt: str_field(args, "prompt").unwrap_or_default(),
-            },
+            "UserPromptSubmit" => {
+                HookEvent::UserPromptSubmit { turn_id: str_field(args, "turn_id").unwrap_or_default(), prompt: str_field(args, "prompt").unwrap_or_default() }
+            }
             "Stop" => HookEvent::Stop {
                 turn_id: str_field(args, "turn_id").unwrap_or_default(),
                 last_assistant_message: str_field(args, "last_assistant_message"),
@@ -95,6 +94,12 @@ impl HookEvent {
             _ => return None,
         };
         Some((event, session_id))
+    }
+
+    /// The sub-agent a hook event belongs to, when the host says it comes from one. The host
+    /// sets `agent_id` (the sub-agent's own thread id) only on events of sub-agent threads.
+    pub fn agent_id_of(args: &Value) -> Option<String> {
+        str_field(args, "agent_id")
     }
 }
 
@@ -140,8 +145,23 @@ pub struct HookEnvelope {
     pub session_id: Option<String>,
     pub received_at_ms: i64,
     pub delivery: Delivery,
+    /// Set when the host marked the event as coming from a sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(flatten)]
     pub event: HookEvent,
+}
+
+impl HookEnvelope {
+    /// Whether the event comes from a sub-agent the conversation's model started, not from the
+    /// conversation the user is having. Such threads are never collected.
+    ///
+    /// Two signs, either is enough: the host named the agent, or the session the event belongs
+    /// to is another thread (a sub-agent's session is its parent's; for a conversation of the
+    /// user's own, including a resumed or forked one, the two ids are equal).
+    pub fn is_subagent(&self) -> bool {
+        self.agent_id.is_some() || self.session_id.as_deref().is_some_and(|session| session != self.thread_id)
+    }
 }
 
 /// What Collaborator answers to a hook.
@@ -189,6 +209,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sub_agent_events_are_told_apart_from_the_users_own_conversations() {
+        let stdin = json!({ "session_id": "parent", "agent_id": "child", "agent_type": "default", "hook_event_name": "UserPromptSubmit", "turn_id": "t", "prompt": "子任务" });
+        assert_eq!(HookEvent::agent_id_of(&stdin).as_deref(), Some("child"));
+        // A template the host did not fill is the same as no agent.
+        assert_eq!(HookEvent::agent_id_of(&json!({ "agent_id": "${agent_id}" })), None);
+        assert_eq!(HookEvent::agent_id_of(&json!({ "agent_id": "" })), None);
+        let (event, session_id) = HookEvent::from_hook_args(&stdin).unwrap();
+        let envelope = |thread: &str, session: Option<&str>, agent: Option<&str>| HookEnvelope {
+            thread_id: thread.into(),
+            session_id: session.map(str::to_string),
+            received_at_ms: 1,
+            delivery: Delivery::McpTool,
+            agent_id: agent.map(str::to_string),
+            event: event.clone(),
+        };
+        assert_eq!(session_id.as_deref(), Some("parent"));
+        assert!(envelope("child", Some("parent"), None).is_subagent(), "its session is another thread");
+        assert!(envelope("child", None, Some("child")).is_subagent(), "the host named the agent");
+        assert!(!envelope("thread", Some("thread"), None).is_subagent());
+        assert!(!envelope("thread", None, None).is_subagent());
+        // The marker survives the queue and is absent from ordinary events.
+        let text = serde_json::to_string(&envelope("child", None, Some("child"))).unwrap();
+        assert_eq!(serde_json::from_str::<HookEnvelope>(&text).unwrap().agent_id.as_deref(), Some("child"));
+        assert!(!serde_json::to_string(&envelope("thread", Some("thread"), None)).unwrap().contains("agent_id"));
+    }
+
+    #[test]
     fn parses_stop_arguments_as_the_host_sends_them() {
         let args = json!({
             "event": "Stop", "session_id": "s1", "turn_id": "t9",
@@ -229,11 +276,7 @@ mod tests {
 
     #[test]
     fn host_json_only_carries_fields_valid_for_the_event() {
-        let out = HookOutput {
-            system_message: Some("note".into()),
-            additional_context: Some("ctx".into()),
-            block_reason: Some("keep going".into()),
-        };
+        let out = HookOutput { system_message: Some("note".into()), additional_context: Some("ctx".into()), block_reason: Some("keep going".into()) };
         assert_eq!(
             out.to_host_json("UserPromptSubmit"),
             json!({ "systemMessage": "note", "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": "ctx" } })
@@ -251,6 +294,7 @@ mod tests {
             session_id: None,
             received_at_ms: 5,
             delivery: Delivery::McpTool,
+            agent_id: None,
             event: HookEvent::Interrupt { turn_id: "t".into() },
         };
         let v = serde_json::to_value(&env).unwrap();

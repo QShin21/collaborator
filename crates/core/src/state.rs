@@ -404,12 +404,7 @@ impl TaskState {
         if let Some(old) = self.goal.take() {
             let (kept, archived): (Vec<_>, Vec<_>) = std::mem::take(&mut self.acceptance).into_iter().partition(|a| a.user_confirmed);
             self.acceptance = kept;
-            self.goal_history.push(GoalRecord {
-                goal: old,
-                replaced_turn: turn,
-                acceptance: archived,
-                milestones: std::mem::take(&mut self.milestones),
-            });
+            self.goal_history.push(GoalRecord { goal: old, replaced_turn: turn, acceptance: archived, milestones: std::mem::take(&mut self.milestones) });
             if self.goal_history.len() > MAX_GOAL_HISTORY {
                 let extra = self.goal_history.len() - MAX_GOAL_HISTORY;
                 self.goal_history.drain(..extra);
@@ -446,13 +441,7 @@ impl TaskState {
             }
             (None, Role::Primary) if !title.is_empty() && u.id.is_empty() => {
                 let id = self.new_id('M');
-                self.milestones.push(Milestone {
-                    id,
-                    title,
-                    status: u.status,
-                    evidence: clean(&u.evidence, MAX_EVIDENCE_CHARS),
-                    updated_turn: turn,
-                });
+                self.milestones.push(Milestone { id, title, status: u.status, evidence: clean(&u.evidence, MAX_EVIDENCE_CHARS), updated_turn: turn });
             }
             _ => {}
         }
@@ -575,7 +564,7 @@ impl TaskState {
     /// Work the assistant reported as done, most recent first. This is the "完成情况" list.
     pub fn reported_done(&self) -> Vec<&Milestone> {
         let mut done: Vec<&Milestone> = self.milestones.iter().filter(|m| m.status >= Progress::Claimed).collect();
-        done.sort_by(|a, b| b.updated_turn.cmp(&a.updated_turn));
+        done.sort_by_key(|m| std::cmp::Reverse(m.updated_turn));
         done
     }
 }
@@ -656,10 +645,7 @@ mod tests {
         let mut s = TaskState::default();
         s.apply(&StateUpdate { add_acceptance: vec!["重复导入不产生重复行".into()], ..Default::default() }, 1, Role::Primary);
         let id = s.acceptance[0].id.clone();
-        let set = |status| StateUpdate {
-            acceptance: vec![AcceptanceUpdate { id: id.clone(), status, evidence: "测试通过".into() }],
-            ..Default::default()
-        };
+        let set = |status| StateUpdate { acceptance: vec![AcceptanceUpdate { id: id.clone(), status, evidence: "测试通过".into() }], ..Default::default() };
         s.apply(&set(AcceptanceStatus::Met), 3, Role::Secondary);
         assert_eq!(s.acceptance[0].status, AcceptanceStatus::Unmet, "secondary cannot raise");
         s.apply(&set(AcceptanceStatus::Met), 3, Role::Primary);

@@ -1,0 +1,54 @@
+{
+ "id": 17,
+ "result": {
+  "thread": {
+   "id": "01a27d66-e4bf-76c3-b27c-a62dfa904bf3",
+   "environments": null,
+   "extra": null,
+   "sessionId": "01a27d66-e4bf-76c3-b27c-a62dfa904bf3",
+   "forkedFromId": null,
+   "attachedToThreadId": null,
+   "parentThreadId": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+   "preview": "子代理任务：用一句话回答",
+   "ephemeral": false,
+   "section": null,
+   "sectionEnteredAt": null,
+   "projectId": null,
+   "historyMode": "paginated",
+   "modelProvider": "fake",
+   "model": "fake-gpt",
+   "reasoningEffort": null,
+   "createdAt": 1797400224,
+   "updatedAt": 1797400225,
+   "recencyAt": 1797400224,
+   "status": {
+    "type": "notLoaded"
+   },
+   "path": "/tmp/gate/codex-home/sessions/2026/12/16/rollout-2026-12-16T13-50-24-01a27d66-e4bf-76c3-b27c-a62dfa904bf3.jsonl",
+   "cwd": "/tmp/gate/work",
+   "cliVersion": "0.178.0-alpha.5",
+   "originator": "collaborator_tests",
+   "source": {
+    "subAgent": {
+     "thread_spawn": {
+      "parent_thread_id": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+      "depth": 1,
+      "agent_path": null,
+      "agent_nickname": "Dalton",
+      "agent_role": null
+     }
+    }
+   },
+   "canAcceptDirectInput": null,
+   "threadSource": "subagent",
+   "agentNickname": "Dalton",
+   "agentRole": null,
+   "gitInfo": null,
+   "name": null,
+   "daybreakEnabled": null,
+   "daybreakProgramPropagationEnrolled": null,
+   "turns": []
+  },
+  "readState": null
+ }
+}

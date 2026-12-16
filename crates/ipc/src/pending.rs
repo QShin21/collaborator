@@ -92,6 +92,7 @@ mod tests {
             session_id: None,
             received_at_ms: at,
             delivery: Delivery::McpTool,
+            agent_id: None,
             event: HookEvent::Stop { turn_id: "t".into(), last_assistant_message: None, stop_hook_active: false },
         }
     }

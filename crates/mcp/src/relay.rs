@@ -186,6 +186,7 @@ mod tests {
             session_id: Some("th-1".into()),
             received_at_ms: 1_700_000_000_000,
             delivery: Delivery::McpTool,
+            agent_id: None,
             event: HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("done".into()), stop_hook_active: false },
         }
     }

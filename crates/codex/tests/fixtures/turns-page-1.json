@@ -1,0 +1,112 @@
+{
+ "id": 6,
+ "result": {
+  "data": [
+   {
+    "id": "01a27d66-cdd3-7c81-855f-c1c20dc54cf9",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-cdd3-7c81-855f-c1c20dc54cf9",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-ce62-7020-9a24-5c10f8ec2ca4",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "第一轮：把导入改成支持断点续传",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400219239,
+      "completedAtMs": 1797400219239
+     },
+     {
+      "type": "agentMessage",
+      "moderation": null,
+      "id": "msg_1",
+      "text": "这是假模型的回复。REPLY-1",
+      "phase": null,
+      "memoryCitation": null,
+      "delivery": null,
+      "questions": null,
+      "startedAtMs": 1797400219268,
+      "completedAtMs": 1797400219268
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400219,
+    "completedAt": 1797400219,
+    "durationMs": 234,
+    "metadata": null
+   },
+   {
+    "id": "01a27d66-cec9-7132-b11f-4eb370600797",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-cec9-7132-b11f-4eb370600797",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-cf1d-7782-ac24-847c1c47051c",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "第二轮：RUN_TOOL 跑一下测试",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400219425,
+      "completedAtMs": 1797400219425
+     },
+     {
+      "type": "commandExecution",
+      "id": "call_2",
+      "pluginId": null,
+      "scriptPath": null,
+      "command": "/bin/bash -lc 'echo tool-ok'",
+      "cwd": "/tmp/gate/work",
+      "processId": "42011",
+      "source": "unifiedExecStartup",
+      "status": "completed",
+      "commandActions": [
+       {
+        "type": "unknown",
+        "command": "echo tool-ok"
+       }
+      ],
+      "aggregatedOutput": "tool-ok\n",
+      "exitCode": 0,
+      "durationMs": 0,
+      "startedAtMs": 1797400219505,
+      "completedAtMs": 1797400219505
+     },
+     {
+      "type": "agentMessage",
+      "moderation": null,
+      "id": "msg_3",
+      "text": "命令跑完了。DONE-3",
+      "phase": null,
+      "memoryCitation": null,
+      "delivery": null,
+      "questions": null,
+      "startedAtMs": 1797400219536,
+      "completedAtMs": 1797400219536
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400219,
+    "completedAt": 1797400219,
+    "durationMs": 279,
+    "metadata": null
+   }
+  ],
+  "itemsRevision": null,
+  "nextCursor": "{\"requestedThreadId\":\"01a27d66-cdc1-7da2-aee4-b7458b9fd2c2\",\"rolloutOrdinal\":14,\"includeAnchor\":false,\"scope\":{\"kind\":\"turns\"}}",
+  "backwardsCursor": "{\"requestedThreadId\":\"01a27d66-cdc1-7da2-aee4-b7458b9fd2c2\",\"rolloutOrdinal\":1,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}"
+ }
+}

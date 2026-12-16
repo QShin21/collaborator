@@ -1,0 +1,99 @@
+{
+ "id": 16,
+ "result": {
+  "data": [
+   {
+    "id": "01a27d66-e41c-7711-a7c3-4dd8b6a3bf73",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-e41c-7711-a7c3-4dd8b6a3bf73",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-e498-7de0-be96-1b6e71422b45",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "请 SPAWN_AGENT 分头去查",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400224925,
+      "completedAtMs": 1797400224925
+     },
+     {
+      "type": "collabAgentToolCall",
+      "id": "call_8",
+      "tool": "spawnAgent",
+      "status": "completed",
+      "senderThreadId": "01a27d66-e413-7c11-aa62-a0cd474cbe67",
+      "receiverThreadIds": [
+       "01a27d66-e4bf-76c3-b27c-a62dfa904bf3"
+      ],
+      "prompt": "子代理任务：用一句话回答",
+      "model": "fake-gpt",
+      "reasoningEffort": "medium",
+      "agentsStates": {
+       "01a27d66-e4bf-76c3-b27c-a62dfa904bf3": {
+        "status": "pendingInit",
+        "message": null
+       }
+      },
+      "startedAtMs": 1797400224959,
+      "completedAtMs": 1797400224964
+     },
+     {
+      "type": "agentMessage",
+      "moderation": null,
+      "id": "msg_9",
+      "text": "命令跑完了。DONE-9",
+      "phase": null,
+      "memoryCitation": null,
+      "delivery": null,
+      "questions": null,
+      "startedAtMs": 1797400224993,
+      "completedAtMs": 1797400224993
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400224,
+    "completedAt": 1797400225,
+    "durationMs": 256,
+    "metadata": null
+   },
+   {
+    "id": "01a27d66-eb04-74a0-a452-3a5467c5c17f",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-eb04-74a0-a452-3a5467c5c17f",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-eb42-7150-a8bb-a18723254e51",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "EMPTY_REPLY 这一轮模型什么都不说",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400226629,
+      "completedAtMs": 1797400226629
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400226,
+    "completedAt": 1797400226,
+    "durationMs": 132,
+    "metadata": null
+   }
+  ],
+  "itemsRevision": null,
+  "nextCursor": null,
+  "backwardsCursor": "{\"requestedThreadId\":\"01a27d66-e413-7c11-aa62-a0cd474cbe67\",\"rolloutOrdinal\":1,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}"
+ }
+}

@@ -6,19 +6,23 @@
 //
 //   SLOW<ms>     answer after <ms> milliseconds (to interrupt a turn, or to read it mid-flight)
 //   RUN_TOOL     first ask for one harmless shell command, then answer
+//   SPAWN_AGENT  first ask the host to start a sub-agent, then answer
+//   EMPTY_REPLY  end the turn without saying anything
 //   otherwise    a fixed sentence with a running number
 //
 // A script file (FAKE_SCRIPT, JSON: {"<text contained in the user message>": "<reply>"})
 // overrides the fixed sentence.
 //
 // Environment: FAKE_PORT (0 = any), FAKE_PORTFILE (the chosen port is written there),
-// FAKE_LOG (one JSON line per request: which tools the host offered, what the input held).
+// FAKE_LOG (one JSON line per request: which tools the host offered, what the input held),
+// FAKE_DUMP_DIR (every request body is written there as req-<n>.json).
 import http from 'node:http';
 import fs from 'node:fs';
 
 const LOG = process.env.FAKE_LOG;
 const PORTFILE = process.env.FAKE_PORTFILE;
 const SCRIPT = process.env.FAKE_SCRIPT;
+const DUMP_DIR = process.env.FAKE_DUMP_DIR;
 const log = (o) => LOG && fs.appendFileSync(LOG, JSON.stringify({ t: Date.now(), ...o }) + '\n');
 const script = () => { try { return JSON.parse(fs.readFileSync(SCRIPT, 'utf8')); } catch { return {}; } };
 const textOf = (item) => (Array.isArray(item?.content) ? item.content.map((c) => c.text || '').join('') : typeof item?.content === 'string' ? item.content : '');
@@ -47,6 +51,10 @@ http.createServer((req, res) => {
     const users = input.filter((i) => i.type === 'message' && i.role === 'user');
     const lastUser = textOf(users[users.length - 1]);
     const whole = JSON.stringify(request);
+    if (DUMP_DIR) {
+      fs.mkdirSync(DUMP_DIR, { recursive: true });
+      fs.writeFileSync(`${DUMP_DIR}/req-${n}.json`, JSON.stringify(request, null, 1));
+    }
     log({
       n,
       lastUser: lastUser.slice(0, 200),
@@ -62,6 +70,13 @@ http.createServer((req, res) => {
     const message = (text) => ({ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text }] });
     const afterTool = /_output$/.test(last.type || '');
 
+    if (!afterTool && /EMPTY_REPLY/.test(lastUser)) {
+      return sse(res, [
+        { type: 'response.created', response: { id } },
+        { type: 'response.completed', response: { id, usage: { input_tokens: 10, input_tokens_details: null, output_tokens: 0, output_tokens_details: null, total_tokens: 10 } } },
+      ]);
+    }
+
     const slow = /SLOW(\d+)/.exec(lastUser);
     if (slow && !afterTool) return setTimeout(() => done(message(`慢回复完成。SLOWDONE-${n}`)), Number(slow[1]));
 
@@ -70,6 +85,11 @@ http.createServer((req, res) => {
       const name = shell?.name || 'shell';
       const args = name === 'exec_command' ? { cmd: 'echo tool-ok' } : name === 'shell_command' ? { command: 'echo tool-ok' } : { command: ['bash', '-lc', 'echo tool-ok'] };
       return done({ type: 'function_call', id: `fc_${n}`, call_id: `call_${n}`, name, arguments: JSON.stringify(args) });
+    }
+
+    if (!afterTool && /SPAWN_AGENT/.test(lastUser)) {
+      const args = { message: '子代理任务：用一句话回答' };
+      return done({ type: 'function_call', id: `fc_${n}`, call_id: `call_${n}`, namespace: 'multi_agent_v1', name: 'spawn_agent', arguments: JSON.stringify(args) });
     }
 
     const scripted = Object.entries(script()).find(([needle]) => lastUser.includes(needle));

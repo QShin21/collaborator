@@ -1,0 +1,50 @@
+{
+ "id": 18,
+ "result": {
+  "data": [
+   {
+    "id": "01a27d66-e4c3-7e22-a4e5-e01b6c1f13a6",
+    "clientTurnId": null,
+    "rootTurnId": "01a27d66-e41c-7711-a7c3-4dd8b6a3bf73",
+    "items": [
+     {
+      "type": "userMessage",
+      "id": "01a27d66-e51c-7ca0-8a85-205f0a8837f6",
+      "clientId": null,
+      "content": [
+       {
+        "type": "text",
+        "text": "子代理任务：用一句话回答",
+        "text_elements": []
+       }
+      ],
+      "startedAtMs": 1797400225054,
+      "completedAtMs": 1797400225054
+     },
+     {
+      "type": "agentMessage",
+      "moderation": null,
+      "id": "msg_10",
+      "text": "这是假模型的回复。REPLY-10",
+      "phase": null,
+      "memoryCitation": null,
+      "delivery": null,
+      "questions": null,
+      "startedAtMs": 1797400225074,
+      "completedAtMs": 1797400225074
+     }
+    ],
+    "itemsView": "full",
+    "status": "completed",
+    "error": null,
+    "startedAt": 1797400224,
+    "completedAt": 1797400225,
+    "durationMs": 135,
+    "metadata": null
+   }
+  ],
+  "itemsRevision": null,
+  "nextCursor": null,
+  "backwardsCursor": "{\"requestedThreadId\":\"01a27d66-e4bf-76c3-b27c-a62dfa904bf3\",\"rolloutOrdinal\":1,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}"
+ }
+}

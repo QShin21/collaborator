@@ -17,10 +17,7 @@ struct Rule {
 }
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    let rule = |pattern: &str, replacement: &'static str| Rule {
-        re: Regex::new(pattern).expect("redaction pattern must compile"),
-        replacement,
-    };
+    let rule = |pattern: &str, replacement: &'static str| Rule { re: Regex::new(pattern).expect("redaction pattern must compile"), replacement };
     vec![
         // PEM private keys, including the body.
         rule(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[已隐藏]"),

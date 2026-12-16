@@ -1,0 +1,9 @@
+{
+ "id": 1,
+ "result": {
+  "userAgent": "collaborator_tests/0.178.0-alpha.5 (Ubuntu 24.4.0; aarch64) unknown (collaborator_tests; 0.0.0)",
+  "codexHome": "/tmp/gate/codex-home",
+  "platformFamily": "unix",
+  "platformOs": "linux"
+ }
+}

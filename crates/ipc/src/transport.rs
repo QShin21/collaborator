@@ -55,9 +55,7 @@ mod imp {
     pub async fn connect(endpoint: &str) -> io::Result<BoxStream> {
         match UnixStream::connect(endpoint).await {
             Ok(stream) => Ok(Box::new(stream)),
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-                Err(io::Error::new(io::ErrorKind::NotFound, e))
-            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Err(io::Error::new(io::ErrorKind::NotFound, e)),
             Err(e) => Err(e),
         }
     }
@@ -91,9 +89,7 @@ mod imp {
         pub fn bind(endpoint: &str) -> io::Result<Listener> {
             match create(endpoint, true) {
                 Ok(server) => Ok(Listener { endpoint: endpoint.to_string(), next: Some(server) }),
-                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                    Err(io::Error::new(io::ErrorKind::AddrInUse, "another worker is already listening"))
-                }
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => Err(io::Error::new(io::ErrorKind::AddrInUse, "another worker is already listening")),
                 Err(e) => Err(e),
             }
         }

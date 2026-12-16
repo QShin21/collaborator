@@ -73,7 +73,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Decode lowercase or uppercase hex. `None` for odd length or a non-hex character.
 pub fn unhex(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     bytes.chunks(2).map(|pair| Some(((pair[0] as char).to_digit(16)? * 16 + (pair[1] as char).to_digit(16)?) as u8)).collect()

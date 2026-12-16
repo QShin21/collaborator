@@ -410,7 +410,12 @@ mod tests {
         let mut two = seat(2, ProviderKind::Gemini, "gemini-pro");
         two.proxy = Some("  ".into());
         let mut s = Settings {
-            supervisors: vec![two.clone(), Supervisor { seat: 9, ..two.clone() }, Supervisor { shares_seat1_connection: true, base_url: " https://a.b/ ".into(), ..seat(1, ProviderKind::Anthropic, "x") }, two],
+            supervisors: vec![
+                two.clone(),
+                Supervisor { seat: 9, ..two.clone() },
+                Supervisor { shares_seat1_connection: true, base_url: " https://a.b/ ".into(), ..seat(1, ProviderKind::Anthropic, "x") },
+                two,
+            ],
             daily_budget_usd: Some(-1.0),
             thread_budget_usd: Some(f64::NAN),
             retention_days: 0,

@@ -53,6 +53,14 @@ function events(threadId) {
   }
 }
 const names = (list) => list.map((e) => e.name).join(' ');
+function threadIds() {
+  const d = db();
+  try {
+    return d.prepare('SELECT thread_id FROM thread ORDER BY first_seen_ms').all().map((r) => r.thread_id);
+  } finally {
+    d.close();
+  }
+}
 async function until(pred, timeout = 8000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
@@ -133,6 +141,14 @@ try {
   check('A 线程的事件只属于 A', names(ea) === 'SessionStart UserPromptSubmit Stop UserPromptSubmit Stop' && ea[3].turn_id === a2turn.turnId && ea[3].detail.prompt.startsWith('A 线程第二轮'), names(ea));
   check('B 线程的事件只属于 B', names(eb) === 'SessionStart UserPromptSubmit Stop' && eb[1].turn_id === b1.turnId && eb[1].detail.prompt.startsWith('B 线程第一轮'), names(eb));
 
+  // A turn that ends without a final message: the Stop hook has nothing to put into its
+  // `last_assistant_message` template, and must still arrive.
+  const silent = await a.turn(B.id, 'EMPTY_REPLY 这一轮模型什么都不说');
+  await until(() => events(B.id).length >= 5);
+  const silentStop = events(B.id).filter((e) => e.turn_id === silent.turnId && e.name === 'Stop')[0];
+  check('模型什么都没说的一轮，Stop 照样送到', silent.status === 'completed' && !!silentStop && hookRuns(silent.notes).every((h) => h.status === 'completed'), { status: silent.status, runs: hookRuns(silent.notes), got: names(events(B.id)) });
+  observations.silentStopDetail = silentStop?.detail;
+
   const fork = await a.req('thread/fork', { threadId: A.id });
   const C = fork.result?.thread;
   check('从 A 分叉出 C', !!C && C.id !== A.id, fork.error);
@@ -158,7 +174,20 @@ try {
   check('后台收到 Interrupt，轮次标识正确', interrupt?.turn_id === slowTurn, events(B.id).map((e) => `${e.name}:${e.turn_id}`));
 
   // ------------------------------------------------------------------------------------------
-  section('五、面板工具');
+  section('五、子代理不采集');
+  const S = (await a.req('thread/start', threadOptions)).result.thread;
+  const s1 = await a.turn(S.id, '请 SPAWN_AGENT 分头去查');
+  await sleep(1500); // the sub-agent runs on after its parent's turn
+  const parentTurns = await a.req('thread/turns/list', { threadId: S.id, itemsView: 'full', sortDirection: 'asc' });
+  const spawned = (parentTurns.result?.data || []).flatMap((t) => t.items || []).find((i) => i.type === 'collabAgentToolCall')?.receiverThreadIds?.[0];
+  check('这一轮里模型确实起了一个子代理', s1.status === 'completed' && !!spawned, parentTurns.error ?? s1.status);
+  check('宿主对子代理线程也触发了钩子', a.notes.some((n) => n.method === 'hook/completed' && n.params?.threadId === spawned), spawned);
+  await until(() => events(S.id).length >= 3);
+  check('父线程只有自己的三个事件', names(events(S.id)) === 'SessionStart UserPromptSubmit Stop', names(events(S.id)));
+  check('子代理线程没有被登记，也没有任何事件', !threadIds().includes(spawned) && events(spawned ?? 'none').length === 0 && threadIds().length === 4, threadIds());
+
+  // ------------------------------------------------------------------------------------------
+  section('六、面板工具');
   const opened = await tool(a, A.id, 'collaborator_thread');
   check('打开面板：拿到令牌和这条线程的快照', opened.ok === true && typeof opened.token === 'string' && opened.snapshot?.known === true, opened);
   const snap = await tool(a, A.id, 'snapshot', { token: opened.token });
@@ -170,14 +199,14 @@ try {
   const forged = await tool(a, A.id, 'snapshot', { token: `${opened.token.slice(0, -4)}0000` });
   check('伪造的令牌：拒绝', forged.ok === false && forged.error?.code === 'bad_token', forged);
   const health = await tool(a, A.id, 'health');
-  check('诊断信息可取', health.ok === true && health.pid > 0 && health.database?.threads === 3, health);
+  check('诊断信息可取', health.ok === true && health.pid > 0 && health.database?.threads === 4, health);
   observations.hostFacts = health.host;
   check('后台知道宿主的 codex 在哪', health.host?.codex_path === fs.realpathSync(codex) || health.host?.codex_path === codex, health.host);
   const resources = await a.req('mcpServer/resource/read', { threadId: A.id, server: 'collaborator', uri: `ui://collaborator/panel-${entry?.version}.html` });
   check('面板页面可读', (resources.result?.contents?.[0]?.text || '').includes('<'), resources.error ?? Object.keys(resources.result || {}));
 
   // ------------------------------------------------------------------------------------------
-  section('六、另一个进程读对话历史');
+  section('七、另一个进程读对话历史');
   reader = startAppServer(codex, dirs.home, dirs.logs, 'reader');
   const t0 = Date.now();
   await reader.init();
@@ -210,7 +239,7 @@ try {
   reader = null;
 
   // ------------------------------------------------------------------------------------------
-  section('七、后台进程不在时不丢事件');
+  section('八、后台进程不在时不丢事件');
   const pidBefore = health.pid;
   process.kill(pidBefore, 'SIGKILL'); // the worker this test's own install started
   await sleep(300);
@@ -222,12 +251,12 @@ try {
   check('这一轮的两个事件一个不少，顺序没乱', names(tail) === 'UserPromptSubmit Stop' && tail.every((e) => e.turn_id === a4.turnId), tail.map((e) => `${e.name}:${e.delivery}`));
   check('至少一个事件是从待处理队列补录的', tail.some((e) => e.delivery === 'queue'), tail.map((e) => e.delivery));
   const healthAfter = await tool(a, A.id, 'health');
-  check('后台被自动拉起，换了进程，数据还在', healthAfter.ok === true && healthAfter.pid !== pidBefore && healthAfter.database?.threads === 3 && healthAfter.pending_events === 0, healthAfter);
+  check('后台被自动拉起，换了进程，数据还在', healthAfter.ok === true && healthAfter.pid !== pidBefore && healthAfter.database?.threads === 4 && healthAfter.pending_events === 0, healthAfter);
   const reopened = await tool(a, A.id, 'snapshot', { token: opened.token });
   check('重启前签发的面板令牌仍然有效', reopened.ok === true, reopened);
 
   // ------------------------------------------------------------------------------------------
-  section('八、压缩');
+  section('九、压缩');
   const compact = await a.req('thread/compact/start', { threadId: A.id });
   observations.compactRequest = compact.error ?? 'accepted';
   if (!compact.error) {
@@ -239,7 +268,7 @@ try {
   }
 
   // ------------------------------------------------------------------------------------------
-  section('九、应用重启后恢复线程');
+  section('十、应用重启后恢复线程');
   await a.close();
   a = null;
   a2 = startAppServer(codex, dirs.home, dirs.logs, 'a2');
@@ -254,7 +283,7 @@ try {
   check('钩子信任跨重启保留', hookRuns(a5.notes).length >= 3, hookRuns(a5.notes));
 
   // ------------------------------------------------------------------------------------------
-  section('十、GPT 看不到 Collaborator 的工具');
+  section('十一、GPT 看不到 Collaborator 的工具');
   const seen = model.requests();
   check('发给模型的请求里没有 Collaborator 的任何工具', seen.length > 0 && seen.every((q) => !q.mentionsCollaboratorTool), seen.filter((q) => q.mentionsCollaboratorTool).map((q) => q.toolNames));
   check('未配置时没有往对话里加任何内容', seen.every((q) => !(q.developerTexts || []).some((t) => t.includes('Collaborator'))), seen.flatMap((q) => q.developerTexts || []).filter((t) => t.includes('Collaborator')));
@@ -262,7 +291,7 @@ try {
   a2 = null;
 
   // ------------------------------------------------------------------------------------------
-  section('十一、退路：命令钩子');
+  section('十二、退路：命令钩子');
   r = run(installed, ['install', ...common, '--hooks', 'command']);
   check('切到命令钩子：安装成功', r.status === 0, r.stdout + r.stderr);
   b = startAppServer(codex, dirs.home, dirs.logs, 'b');
@@ -275,11 +304,18 @@ try {
   const ed = events(D.id);
   check('命令钩子同样把三个事件送到后台', d1.status === 'completed' && names(ed) === 'SessionStart UserPromptSubmit Stop' && ed.every((e) => e.delivery === 'command'), ed.map((e) => `${e.name}:${e.delivery}`));
   check('命令钩子带的内容一样完整', ed[1]?.detail.prompt === '命令钩子下的第一轮' && ed[1]?.turn_id === d1.turnId && /REPLY-\d+/.test(ed[2]?.detail.last_assistant_message || ''), ed.map((e) => e.detail));
+  // Over command hooks a sub-agent's event carries its parent's session id.
+  const countThreads = threadIds().length;
+  const d2 = await b.turn(D.id, '命令钩子下 SPAWN_AGENT 分头去查');
+  await sleep(1500);
+  await until(() => events(D.id).length >= 5);
+  const tailD = events(D.id).slice(3);
+  check('命令钩子下，子代理的事件没有混进父线程', d2.status === 'completed' && names(tailD) === 'UserPromptSubmit Stop' && tailD.every((e) => e.turn_id === d2.turnId) && threadIds().length === countThreads, { tail: tailD.map((e) => `${e.name}:${e.detail.prompt ?? ''}`), threads: threadIds().length, countThreads });
   await b.close();
   b = null;
 
   // ------------------------------------------------------------------------------------------
-  section('十二、卸载');
+  section('十三、卸载');
   r = run(installed, ['uninstall', ...common, '--yes']);
   fs.writeFileSync(path.join(dirs.logs, 'uninstall.out'), r.stdout + r.stderr);
   check('卸载成功', r.status === 0, r.stdout + r.stderr);

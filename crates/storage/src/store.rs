@@ -748,7 +748,15 @@ impl Store {
     // ---- turns -----------------------------------------------------------------------------
 
     /// Record a turn seen in the history. An existing row keeps its check result.
-    pub fn upsert_turn(&self, thread_id: &str, turn_id: &str, number: u32, status: TurnStatus, started_ms: Option<i64>, completed_ms: Option<i64>) -> Result<()> {
+    pub fn upsert_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        number: u32,
+        status: TurnStatus,
+        started_ms: Option<i64>,
+        completed_ms: Option<i64>,
+    ) -> Result<()> {
         self.conn().execute(
             "INSERT INTO turn (thread_id, turn_id, number, status, started_ms, completed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (thread_id, turn_id) DO UPDATE SET number = excluded.number, status = excluded.status,
@@ -784,6 +792,7 @@ impl Store {
             .optional()?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_turn_check(
         &self,
         thread_id: &str,
@@ -808,6 +817,7 @@ impl Store {
 
     // ---- rounds and calls ------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_round(&self, thread_id: &str, kind: &str, trigger: &str, turn_number: u32, goal_version: u32, question: &str, now_ms: i64) -> Result<i64> {
         let conn = self.conn();
         conn.execute(
@@ -1033,7 +1043,8 @@ impl Store {
 
     /// Whether a notice with this key was ever queued for the thread.
     pub fn has_notice(&self, thread_id: &str, key: &str) -> Result<bool> {
-        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM notice WHERE thread_id = ?1 AND key = ?2)", params![thread_id, key], |r| r.get::<_, i64>(0))? != 0)
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM notice WHERE thread_id = ?1 AND key = ?2)", params![thread_id, key], |r| r.get::<_, i64>(0))?
+            != 0)
     }
 
     /// The queued lines that have not been shown, oldest first; they are marked as shown.
@@ -1065,16 +1076,20 @@ impl Store {
     pub fn take_job(&self, thread_id: &str, now_ms: i64) -> Result<Option<JobRow>> {
         let conn = self.conn();
         let job = conn
-            .query_row("SELECT id, thread_id, kind, payload, status, created_ms FROM job WHERE thread_id = ?1 AND status = 'queued' ORDER BY id LIMIT 1", [thread_id], |r| {
-                Ok(JobRow {
-                    id: r.get(0)?,
-                    thread_id: r.get(1)?,
-                    kind: r.get(2)?,
-                    payload: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
-                    status: r.get(4)?,
-                    created_ms: r.get(5)?,
-                })
-            })
+            .query_row(
+                "SELECT id, thread_id, kind, payload, status, created_ms FROM job WHERE thread_id = ?1 AND status = 'queued' ORDER BY id LIMIT 1",
+                [thread_id],
+                |r| {
+                    Ok(JobRow {
+                        id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        kind: r.get(2)?,
+                        payload: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+                        status: r.get(4)?,
+                        created_ms: r.get(5)?,
+                    })
+                },
+            )
             .optional()?;
         if let Some(job) = &job {
             conn.execute("UPDATE job SET status = 'running', updated_ms = ?2 WHERE id = ?1", params![job.id, now_ms])?;
@@ -1193,9 +1208,7 @@ mod tests {
     fn settings_default_then_round_trip() {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.settings().unwrap(), Settings::default());
-        let mut s = Settings::default();
-        s.auto_gate = true;
-        s.daily_budget_usd = Some(2.0);
+        let s = Settings { auto_gate: true, daily_budget_usd: Some(2.0), ..Settings::default() };
         store.save_settings(&s).unwrap();
         assert_eq!(store.settings().unwrap(), s);
         assert_eq!(store.get_value::<String>("missing").unwrap(), None);
@@ -1306,7 +1319,8 @@ mod tests {
     fn advice_states_and_superseding() {
         let store = Store::open_in_memory().unwrap();
         store.touch_thread(&seed("t1", 1)).unwrap();
-        let new = |kind, text| NewAdvice { thread_id: "t1", kind, turn_number: 2, goal_version: 1, text, seats: &[2, 1, 2], created_ms: 5, ..Default::default() };
+        let new =
+            |kind, text| NewAdvice { thread_id: "t1", kind, turn_number: 2, goal_version: 1, text, seats: &[2, 1, 2], created_ms: 5, ..Default::default() };
         let a = store.add_advice(&new(s::ADVICE_NEXT_STEP, "先写测试")).unwrap();
         let b = store.add_advice(&new(s::ADVICE_NEXT_STEP, "再跑一遍")).unwrap();
         let c = store.add_advice(&new(s::ADVICE_REWORK, "补上重试的证据")).unwrap();
@@ -1322,7 +1336,10 @@ mod tests {
     fn decisions_record_choice_and_follow_up() {
         let store = Store::open_in_memory().unwrap();
         store.touch_thread(&seed("t1", 1)).unwrap();
-        let options = vec![DecisionOption { label: "整批回滚".into(), cost: "整批重来".into() }, DecisionOption { label: "跳过并记录".into(), cost: "数据不完整".into() }];
+        let options = vec![
+            DecisionOption { label: "整批回滚".into(), cost: "整批重来".into() },
+            DecisionOption { label: "跳过并记录".into(), cost: "数据不完整".into() },
+        ];
         let id = store
             .add_decision(&NewDecision {
                 thread_id: "t1",

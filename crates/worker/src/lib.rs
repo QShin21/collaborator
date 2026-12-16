@@ -169,14 +169,14 @@ fn apply_retention(app: &App, now: i64) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use super::*;
     use collab_core::event::{Delivery, HookEnvelope, HookEvent};
     use collab_ipc::{Client, IpcError};
     use serde_json::Value;
+    use serde_json::json;
 
     fn envelope(thread: &str, event: HookEvent) -> HookEnvelope {
-        HookEnvelope { thread_id: thread.into(), session_id: Some(thread.into()), received_at_ms: now_ms(), delivery: Delivery::McpTool, event }
+        HookEnvelope { thread_id: thread.into(), session_id: Some(thread.into()), received_at_ms: now_ms(), delivery: Delivery::McpTool, agent_id: None, event }
     }
 
     async fn call(client: &Client, method: &str, params: Value) -> Result<Value, IpcError> {

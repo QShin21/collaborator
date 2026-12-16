@@ -113,9 +113,8 @@ pub fn running_exes_named(stem: &str) -> Vec<PathBuf> {
     #[cfg(windows)]
     let pids = crate::win::process::pids_named(&crate::paths::exe_name(stem));
     #[cfg(target_os = "linux")]
-    let pids: Vec<u32> = std::fs::read_dir("/proc")
-        .map(|dir| dir.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok())).collect())
-        .unwrap_or_default();
+    let pids: Vec<u32> =
+        std::fs::read_dir("/proc").map(|dir| dir.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok())).collect()).unwrap_or_default();
     #[cfg(not(any(windows, target_os = "linux")))]
     let pids: Vec<u32> = Vec::new();
     for pid in pids {

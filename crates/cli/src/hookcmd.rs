@@ -21,11 +21,17 @@ pub fn run(paths: &Paths) -> i32 {
     }
     let Ok(payload) = serde_json::from_str::<Value>(&input) else { return 0 };
     let Some((event, session_id)) = HookEvent::from_hook_args(&payload) else { return 0 };
-    let Some(thread_id) = session_id.clone() else { return 0 };
+    // A sub-agent's events carry its parent's session id; `agent_id` is the sub-agent's own
+    // thread. Sub-agent threads are not collected.
+    let agent_id = HookEvent::agent_id_of(&payload);
+    let Some(thread_id) = agent_id.clone().or_else(|| session_id.clone()) else { return 0 };
     let _ = paths.ensure();
     collab_platform::log::init(&paths.log_dir(), "hook", false);
     let name = event.name();
-    let envelope = HookEnvelope { thread_id, session_id, received_at_ms: now_ms(), delivery: Delivery::Command, event };
+    let envelope = HookEnvelope { thread_id, session_id, received_at_ms: now_ms(), delivery: Delivery::Command, agent_id, event };
+    if envelope.is_subagent() {
+        return 0;
+    }
     let relay = Relay::new(paths, "hook", record::worker_launch(paths), HostInfo::detect());
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return 0 };
     let output = runtime.block_on(relay.hook(&envelope));

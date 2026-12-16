@@ -1,0 +1,50 @@
+{
+ "id": 13,
+ "result": {
+  "thread": {
+   "id": "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2",
+   "environments": null,
+   "extra": null,
+   "sessionId": "01a27d66-cdc1-7da2-aee4-b7458b9fd2c2",
+   "forkedFromId": null,
+   "attachedToThreadId": null,
+   "parentThreadId": null,
+   "preview": "第一轮：把导入改成支持断点续传",
+   "ephemeral": false,
+   "section": null,
+   "sectionEnteredAt": null,
+   "projectId": null,
+   "historyMode": "paginated",
+   "modelProvider": "fake",
+   "model": "fake-gpt",
+   "reasoningEffort": null,
+   "createdAt": 1797400219,
+   "updatedAt": 1797400221,
+   "recencyAt": 1797400221,
+   "status": {
+    "type": "notLoaded"
+   },
+   "path": "/tmp/gate/codex-home/sessions/2026/12/16/rollout-2026-12-16T13-50-19-01a27d66-cdc1-7da2-aee4-b7458b9fd2c2.jsonl",
+   "cwd": "/tmp/gate/work",
+   "cliVersion": "0.178.0-alpha.5",
+   "originator": "collaborator_tests",
+   "source": "vscode",
+   "canAcceptDirectInput": null,
+   "threadSource": null,
+   "agentNickname": null,
+   "agentRole": null,
+   "gitInfo": null,
+   "name": null,
+   "daybreakEnabled": null,
+   "daybreakProgramPropagationEnrolled": null,
+   "turns": []
+  },
+  "readState": {
+   "firstUnread": {
+    "type": "turn",
+    "turnId": "01a27d66-cdd3-7c81-855f-c1c20dc54cf9"
+   },
+   "revision": "54fba425-5abc-46bb-bf4c-6c60f380c0b9"
+  }
+ }
+}
