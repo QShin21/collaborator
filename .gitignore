@@ -1,38 +1,16 @@
-__pycache__/
-*.pyc
-.venv/
+# Collaboration handoff notes (local only)
+.collab/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Panel build
+node_modules/
+/ui/.cache/
+
+# Editors and OS
 .DS_Store
-
-# PyInstaller output (root only: a package folder may legitimately be called "build" or "data")
-/build/
-/dist/
-/release/
-*.spec
-
-# The founder's original brief is kept in the working copy only. It is not published
-# with the repository; docs/product-design.md is the plan that is.
-docs/product-brief-original.md
-
-# Task notes handed to a coding agent in this working copy; never part of a commit.
-.*-task.txt
-
-# Plans and attachments handed over privately stay outside the repository. If a copy ever
-# lands in the working tree, it is not to be committed — wherever it sits.
-banxing-long-conversation.md
-/inputs/
-*.private.md
-
-# Agent session files, scratch output and backups
-.claude/
-.tmp-home/
-.dev_*
-*.bak
-*.orig
-
-# local data and secrets never belong in the repository
-.env
-/data/
-settings.json
-state.json
-events.jsonl
-*.log
+Thumbs.db
+.idea/
+.vscode/

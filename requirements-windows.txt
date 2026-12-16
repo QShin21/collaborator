@@ -1,3 +1,0 @@
-# Optional on Windows: the tray icon. The app itself needs only the standard library.
-pystray>=0.19.5        # tray icon (without it the figure simply stays visible)
-Pillow>=10.0           # image for the tray icon
