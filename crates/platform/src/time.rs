@@ -26,6 +26,15 @@ pub fn local_day(unix_ms: i64) -> String {
     }
 }
 
+/// The Unix time in milliseconds at which the local calendar day of `unix_ms` began.
+pub fn local_day_start_ms(unix_ms: i64) -> i64 {
+    use chrono::Timelike;
+    match Local.timestamp_millis_opt(unix_ms).single() {
+        Some(t) => unix_ms - i64::from(t.num_seconds_from_midnight()) * 1000 - i64::from(t.timestamp_subsec_millis()),
+        None => unix_ms - unix_ms.rem_euclid(86_400_000),
+    }
+}
+
 /// How long ago, in the words used by `doctor`: `刚刚`, `3 分钟前`, `2 小时前`, `5 天前`.
 pub fn ago(now_ms: i64, then_ms: i64) -> String {
     let secs = (now_ms - then_ms).max(0) / 1000;

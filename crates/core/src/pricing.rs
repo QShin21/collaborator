@@ -30,14 +30,15 @@ pub struct Usage {
 impl Usage {
     /// Size of the prompt, however it was billed.
     pub fn prompt_tokens(&self) -> u64 {
-        self.input_tokens + self.cached_tokens + self.cache_write_tokens
+        self.input_tokens.saturating_add(self.cached_tokens).saturating_add(self.cache_write_tokens)
     }
 
+    /// The counts come from a service's answer; absurd ones must not bring the program down.
     pub fn add(&mut self, other: &Usage) {
-        self.input_tokens += other.input_tokens;
-        self.cached_tokens += other.cached_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.output_tokens += other.output_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
     }
 }
 
@@ -105,6 +106,20 @@ pub fn price_of(overrides: &[PriceOverride], model: &str) -> Option<Price> {
         return Some(Price::flat(Rates::free_writes(own.input_per_mtok, own.output_per_mtok, own.input_per_mtok)));
     }
     builtin(&id)
+}
+
+/// What a model is assumed to cost when its price is not known: more than most models do, so
+/// that a budget is reached early rather than late. The settings page says so and lets the user
+/// enter the real price.
+pub const FALLBACK: Price = Price::flat(Rates::new(10.0, 50.0, 10.0));
+
+/// Estimated cost of a call in US dollars, and whether the model's price was known. A model
+/// without a known price is counted at [`FALLBACK`].
+pub fn estimate_usd(overrides: &[PriceOverride], model: &str, usage: &Usage) -> (f64, bool) {
+    match price_of(overrides, model) {
+        Some(price) => (price.cost_usd(usage), true),
+        None => (FALLBACK.cost_usd(usage), false),
+    }
 }
 
 /// Estimated cost of a call in US dollars, or `None` when the model's price is not known.
@@ -355,5 +370,18 @@ mod tests {
         total.add(&usage(10, 20, 30, 40));
         assert_eq!(total, usage(11, 22, 33, 44));
         assert_eq!(serde_json::from_str::<Usage>("{}").unwrap(), Usage::default());
+    }
+
+    #[test]
+    fn absurd_counts_do_not_overflow_and_unknown_models_are_counted_high() {
+        let mut total = Usage { input_tokens: u64::MAX - 1, cached_tokens: 5, cache_write_tokens: 0, output_tokens: u64::MAX };
+        total.add(&Usage { input_tokens: 10, cached_tokens: 1, cache_write_tokens: 2, output_tokens: 3 });
+        assert_eq!(total, Usage { input_tokens: u64::MAX, cached_tokens: 6, cache_write_tokens: 2, output_tokens: u64::MAX });
+        assert_eq!(total.prompt_tokens(), u64::MAX);
+
+        let usage = Usage { input_tokens: 1_000_000, cached_tokens: 0, cache_write_tokens: 0, output_tokens: 100_000 };
+        assert_eq!(estimate_usd(&[], "some-unheard-of-model", &usage), (15.0, false));
+        let (known, priced) = estimate_usd(&[], "claude-haiku-5-5", &usage);
+        assert!(priced && known < 1.0);
     }
 }

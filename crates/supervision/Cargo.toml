@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# The scripted stand-in for the model services, for other crates' tests.
+testing = []
+
 [dependencies]
 collab-core.workspace = true
 serde.workspace = true

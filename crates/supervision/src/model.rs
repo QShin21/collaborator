@@ -246,8 +246,8 @@ pub async fn join_all<T>(mut futures: Vec<BoxFuture<'_, T>>) -> Vec<T> {
     results.into_iter().flatten().collect()
 }
 
-#[cfg(test)]
-pub(crate) mod testing {
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     //! A scripted stand-in for the model services.
 
     use super::*;
@@ -264,7 +264,6 @@ pub(crate) mod testing {
         answers: Mutex<Vec<Queue>>,
         scripts: Vec<((Seat, Kind), Script)>,
         pub asked: Mutex<Vec<(Seat, Tier, Ask)>>,
-        pub delay: Option<Duration>,
     }
 
     impl Scripted {
@@ -297,6 +296,13 @@ pub(crate) mod testing {
             self
         }
 
+        /// From now on, answer this seat's requests of this kind with `answer` only.
+        pub fn replace(&self, seat: Seat, kind: Kind, answer: Result<Value, Failure>) {
+            let mut answers = self.answers.lock().unwrap();
+            answers.retain(|(key, _)| *key != (seat, kind));
+            answers.push(((seat, kind), VecDeque::from([answer])));
+        }
+
         pub fn count(&self, kind: Kind) -> usize {
             self.asked.lock().unwrap().iter().filter(|(_, _, ask)| ask.kind == kind).count()
         }
@@ -310,9 +316,6 @@ pub(crate) mod testing {
         fn ask(&self, seat: Seat, tier: Tier, ask: Ask) -> BoxFuture<'_, Result<Reply, Failure>> {
             Box::pin(async move {
                 self.asked.lock().unwrap().push((seat, tier, ask.clone()));
-                if let Some(delay) = self.delay {
-                    tokio::time::sleep(delay).await;
-                }
                 let scripted = self.scripts.iter().find(|(key, _)| *key == (seat, ask.kind)).map(|(_, f)| f(&ask));
                 let answer = match scripted {
                     Some(answer) => answer,

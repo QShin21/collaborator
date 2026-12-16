@@ -35,6 +35,7 @@ pub mod s {
     pub const ROUND_KIND_ASK: &str = "ask";
     pub const ROUND_KIND_RELAY: &str = "relay";
     pub const ROUND_KIND_GATE: &str = "gate";
+    pub const ROUND_KIND_COMPARE: &str = "compare";
 
     pub const ADVICE_NEXT_STEP: &str = "next_step";
     pub const ADVICE_REWORK: &str = "rework";
@@ -114,6 +115,27 @@ pub struct ThreadExtra {
     /// The model the host uses in this conversation, as last reported.
     #[serde(default)]
     pub model: Option<String>,
+    /// The language the user writes in (`zh` or `en`), as of the last check. What is passed back
+    /// to the assistant is worded in it.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Why nothing was checked the last time a check was due: `budget_daily`, `budget_thread`.
+    #[serde(default)]
+    pub held_back: Option<String>,
+    /// What the worker itself is doing for this conversation right now, for the status line:
+    /// `checking:7`, `reviewing:7`, `planning:3`, `comparing:4`, `answering`.
+    #[serde(default)]
+    pub working_on: Option<String>,
+    /// The conversation has turns from before the user agreed to send anything, and the user has
+    /// not said to supervise it from here on.
+    #[serde(default)]
+    pub consent_needed: bool,
+    /// Supervise from the next reading on, without anything that is in the conversation by then.
+    #[serde(default)]
+    pub from_next_read: bool,
+    /// The turn whose direction verdict was last attached for the assistant.
+    #[serde(default)]
+    pub relayed_check_turn: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +178,9 @@ pub struct ThreadMeta<'a> {
     pub origin: ThreadOrigin,
     pub parent_thread_id: Option<&'a str>,
     pub forked_from: Option<&'a str>,
-    pub turns_seen: u32,
+    /// How many turns the conversation has now. `None` when the history was not read. A
+    /// conversation the user rolled back has fewer turns than before.
+    pub turns_seen: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -624,7 +648,7 @@ impl Store {
     pub fn set_thread_meta(&self, thread_id: &str, meta: &ThreadMeta<'_>) -> Result<()> {
         self.conn().execute(
             "UPDATE thread SET title = COALESCE(?2, title), cwd = COALESCE(?3, cwd), origin = ?4, parent_thread_id = COALESCE(?5, parent_thread_id),
-                    forked_from = COALESCE(?6, forked_from), turns_seen = MAX(turns_seen, ?7)
+                    forked_from = COALESCE(?6, forked_from), turns_seen = COALESCE(?7, turns_seen)
              WHERE thread_id = ?1",
             params![thread_id, meta.title, meta.cwd, origin_str(meta.origin), meta.parent_thread_id, meta.forked_from, meta.turns_seen],
         )?;
@@ -652,6 +676,39 @@ impl Store {
         let text = serde_json::to_string(extra)?;
         self.conn().execute("UPDATE thread SET extra_json = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, text])?;
         Ok(())
+    }
+
+    /// Change a thread's facts in one step. Events, the panel and the thread's worker all write
+    /// them; read-then-write in two steps would let one overwrite another. Returns the facts as
+    /// they are afterwards, `None` for an unknown thread.
+    pub fn update_extra(&self, thread_id: &str, change: impl FnOnce(&mut ThreadExtra)) -> Result<Option<ThreadExtra>> {
+        let conn = self.conn();
+        let Some(text) = conn.query_row("SELECT extra_json FROM thread WHERE thread_id = ?1", [thread_id], |r| r.get::<_, String>(0)).optional()? else {
+            return Ok(None);
+        };
+        let before: ThreadExtra = serde_json::from_str(&text).unwrap_or_default();
+        let mut after = before.clone();
+        change(&mut after);
+        if after != before {
+            conn.execute("UPDATE thread SET extra_json = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, serde_json::to_string(&after)?])?;
+        }
+        Ok(Some(after))
+    }
+
+    /// Change a thread's task state in one step, for the same reason. The closure's result is
+    /// handed back with the state as it is afterwards.
+    pub fn update_state<R>(&self, thread_id: &str, change: impl FnOnce(&mut TaskState) -> R) -> Result<Option<(TaskState, R)>> {
+        let conn = self.conn();
+        let Some(text) = conn.query_row("SELECT state_json FROM thread WHERE thread_id = ?1", [thread_id], |r| r.get::<_, String>(0)).optional()? else {
+            return Ok(None);
+        };
+        let before: TaskState = serde_json::from_str(&text).unwrap_or_default();
+        let mut after = before.clone();
+        let result = change(&mut after);
+        if after != before {
+            conn.execute("UPDATE thread SET state_json = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, serde_json::to_string(&after)?])?;
+        }
+        Ok(Some((after, result)))
     }
 
     pub fn set_last_review_turn(&self, thread_id: &str, turn: u32) -> Result<()> {
@@ -780,6 +837,32 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn turn_by_number(&self, thread_id: &str, number: u32) -> Result<Option<TurnRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 AND number = ?2 ORDER BY rowid DESC LIMIT 1"),
+                params![thread_id, number],
+                turn_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Forget turns the history no longer has (a conversation that was rolled back).
+    pub fn drop_turns_except(&self, thread_id: &str, keep: &[&str]) -> Result<usize> {
+        let conn = self.conn();
+        let known: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT turn_id FROM turn WHERE thread_id = ?1")?;
+            let rows = stmt.query_map([thread_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut removed = 0;
+        for turn_id in known.iter().filter(|id| !keep.contains(&id.as_str())) {
+            removed += conn.execute("DELETE FROM turn WHERE thread_id = ?1 AND turn_id = ?2", params![thread_id, turn_id])?;
+        }
+        Ok(removed)
+    }
+
     /// The most recent turn whose check finished, if any.
     pub fn last_checked_turn(&self, thread_id: &str) -> Result<Option<TurnRow>> {
         Ok(self
@@ -813,6 +896,19 @@ impl Store {
         )?;
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
         Ok(())
+    }
+
+    /// Turns that were passed over for the given reason are due for a check again.
+    pub fn requeue_skipped_turns(&self, thread_id: &str, reason: &str) -> Result<usize> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE turn SET check_status = 'none', check_error = NULL WHERE thread_id = ?1 AND check_status = 'skipped' AND check_error = ?2",
+            params![thread_id, reason],
+        )?;
+        if changed > 0 {
+            conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        }
+        Ok(changed)
     }
 
     // ---- rounds and calls ------------------------------------------------------------------
@@ -909,6 +1005,11 @@ impl Store {
         ))?;
         let rows = stmt.query_map(params![thread_id, turn_number], call_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// When a reviewer model was last asked about this thread.
+    pub fn last_call_ms(&self, thread_id: &str) -> Result<Option<i64>> {
+        Ok(self.conn().query_row("SELECT MAX(created_ms) FROM call WHERE thread_id = ?1", [thread_id], |r| r.get(0))?)
     }
 
     // ---- usage -----------------------------------------------------------------------------
@@ -1024,6 +1125,22 @@ impl Store {
         Ok(())
     }
 
+    /// Retire what was said for an earlier goal and never taken up: undelivered advice and
+    /// unanswered questions whose goal version is below `goal_version`.
+    pub fn supersede_stale(&self, thread_id: &str, goal_version: u32) -> Result<usize> {
+        let conn = self.conn();
+        let advice = conn
+            .execute("UPDATE advice SET state = 'superseded' WHERE thread_id = ?1 AND state = 'new' AND goal_version < ?2", params![thread_id, goal_version])?;
+        let decisions = conn.execute(
+            "UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND status = 'pending' AND goal_version < ?2",
+            params![thread_id, goal_version],
+        )?;
+        if advice + decisions > 0 {
+            conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        }
+        Ok(advice + decisions)
+    }
+
     /// Retire decisions nobody answered, typically because the goal changed.
     pub fn supersede_pending_decisions(&self, thread_id: &str) -> Result<usize> {
         Ok(self.conn().execute("UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND status = 'pending'", [thread_id])?)
@@ -1109,6 +1226,11 @@ impl Store {
         let mut stmt = conn.prepare("SELECT DISTINCT thread_id FROM job WHERE status = 'queued'")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Whether anything is waiting for the thread's worker.
+    pub fn has_waiting_jobs(&self, thread_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM job WHERE thread_id = ?1 AND status = 'queued')", [thread_id], |r| r.get::<_, i64>(0))? != 0)
     }
 
     pub fn has_queued_jobs(&self, thread_id: &str, kind: &str) -> Result<bool> {
@@ -1405,7 +1527,7 @@ mod tests {
             store.add_round(id, s::ROUND_KIND_REVIEW, "plan", 1, 1, "", 3).unwrap();
         }
         store.set_send_from_turn("t1", Some(1)).unwrap();
-        store.set_thread_meta("t1", &ThreadMeta { turns_seen: 6, ..Default::default() }).unwrap();
+        store.set_thread_meta("t1", &ThreadMeta { turns_seen: Some(6), ..Default::default() }).unwrap();
         store.clear_thread("t1").unwrap();
         assert_eq!(store.event_count("t1").unwrap(), 0);
         assert!(store.turns("t1").unwrap().is_empty());

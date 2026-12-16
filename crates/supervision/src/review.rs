@@ -8,12 +8,13 @@
 //! side instead.
 
 use crate::check::SeatFailure;
+use crate::context::Material;
 use crate::model::{self, BoxFuture, CallRecord, Models, Tier};
 use crate::prompt::{self, Situation};
 use crate::render;
 use crate::words::{clean, distinct, same};
 use collab_core::review::{Claim, ClaimKind, DecisionDraft, DecisionOption, NextStep, Relation, Review, Seat, Severity, Synthesis, SynthesisGroup, Trigger};
-use collab_core::state::Verdict;
+use collab_core::state::{TaskState, Verdict};
 use collab_core::text::normalize;
 use collab_core::transcript::ThreadSnapshot;
 use collab_core::util::sha256_hex;
@@ -540,13 +541,22 @@ pub async fn run(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> 
         return outcome;
     }
 
-    let listing = listing(&numbered, &published.reviews, request.seed);
-    let ask = prompt::synthesis(request.situation.material, request.situation.state, &listing);
+    weigh(models, &mut outcome, &mut published, &numbered, request.situation.material, request.situation.state, request.seed).await;
+    outcome.published = Some(published);
+    outcome
+}
+
+/// Ask for the synthesis of two reviews: each reviewer's strong model in turn, until one gives
+/// an answer that can be published. Until then the two stand side by side.
+async fn weigh(models: &dyn Models, outcome: &mut Outcome, published: &mut Published, numbered: &Numbered, material: &Material, state: &TaskState, seed: &str) {
+    let listing = listing(numbered, &published.reviews, seed);
+    let ask = prompt::synthesis(material, state, &listing);
     published.status = Status::SideBySide;
-    published.merged = unweighed(&numbered, &published.reviews);
+    published.synthesized_by = None;
+    published.merged = unweighed(numbered, &published.reviews);
     for seat in published.seats() {
         let (mut record, result) = model::call::<SynthesisAnswer>(models, seat, Tier::Strong, ask.clone()).await;
-        let assembled = result.map_err(|failure| failure.message).and_then(|answer| assemble(&numbered, &answer, &published.reviews));
+        let assembled = result.map_err(|failure| failure.message).and_then(|answer| assemble(numbered, &answer, &published.reviews));
         match assembled {
             Ok(merged) => {
                 outcome.calls.push(record);
@@ -564,6 +574,18 @@ pub async fn run(models: &dyn Models, seats: &[Seat], request: &Request<'_>) -> 
                 outcome.calls.push(record);
             }
         }
+    }
+}
+
+/// Weigh two reviews again that could not be merged the first time. The reviews themselves are
+/// kept as they are; `seed` must be the one the review ran with, so the numbering is the same.
+pub async fn resynthesize(models: &dyn Models, previous: &Published, material: &Material, state: &TaskState, source: &Source, seed: &str) -> Outcome {
+    let mut outcome = Outcome { failed: previous.failed.clone(), ..Default::default() };
+    let mut published = previous.clone();
+    if published.reviews.len() >= 2 {
+        let numbered = number(&published.reviews, source, seed);
+        published.claims = numbered.claims.clone();
+        weigh(models, &mut outcome, &mut published, &numbered, material, state, seed).await;
     }
     outcome.published = Some(published);
     outcome
@@ -849,5 +871,45 @@ mod tests {
             let parsed: SynthesisAnswer = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
         }
+    }
+    #[tokio::test]
+    async fn two_reviews_that_could_not_be_merged_are_weighed_again_without_asking_for_them_again() {
+        let snapshot = conversation();
+        let state = TaskState::default();
+        let material = material(&snapshot, &state);
+        let signals = Signals::default();
+        let source = Source::of(&snapshot, 1, 2);
+        let review_of = |summary: &str| json!({ "summary": summary, "verdict": "maybe_off", "claims": [claim("测试其实失败了", "第 2 轮", "risk", "high")], "next_steps": [], "rework": [], "decisions": [], "reply_for_user": "", "uncertain": [] });
+        // Both attempts at the synthesis leave the opinions unsorted.
+        let unsorted = json!({ "groups": [], "conclusion": "还行", "verdict": "on_track" });
+        let models = Scripted::new()
+            .answer(1, Kind::Review, review_of("一号的看法"))
+            .answer(2, Kind::Review, review_of("二号的看法"))
+            .answer(1, Kind::Synthesis, unsorted.clone())
+            .answer(2, Kind::Synthesis, unsorted);
+        let request = Request {
+            situation: Situation { material: &material, state: &state, signals: &signals, sent: &[] },
+            trigger: Trigger::Completion,
+            notes: &[],
+            focus: "",
+            source: &source,
+            seed: "s1",
+        };
+        let first = run(&models, &[1, 2], &request).await.published.unwrap();
+        assert_eq!(first.status, Status::SideBySide);
+        assert_eq!(models.count(Kind::Review), 2);
+
+        let ids: Vec<String> = first.claims.iter().map(|entry| entry.id.clone()).collect();
+        let sorted = json!({ "groups": [{ "topic": "测试", "claim_ids": ids, "relation": "agree", "adopted": [first.claims[0].id], "reason": "两家说的是同一件事" }], "conclusion": "测试没过，不能算完成", "verdict": "maybe_off" });
+        models.replace(1, Kind::Synthesis, Ok(sorted));
+        let again = resynthesize(&models, &first, &material, &state, &source, "s1").await;
+        let published = again.published.unwrap();
+        assert_eq!(published.status, Status::Synthesized);
+        assert_eq!(published.synthesized_by, Some(1));
+        assert_eq!(published.merged.conclusion, "测试没过，不能算完成");
+        assert_eq!(published.claims, first.claims, "the same seed numbers the opinions the same way");
+        assert_eq!(published.reviews, first.reviews);
+        assert_eq!(models.count(Kind::Review), 2, "the reviewers are not asked again");
+        assert_eq!(again.calls.len(), 1);
     }
 }

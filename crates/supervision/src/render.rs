@@ -307,10 +307,28 @@ pub fn turn(turn: &Turn, number: u32, detail: Detail) -> Rendered {
     Rendered { text: fit(text, limits.tokens), redactions }
 }
 
-/// Identifies what a turn looked like when it was checked. A turn that has changed since (it was
-/// still running, or the assistant was made to continue it) is checked again.
+/// Identifies what a turn contained when it was checked. A turn that has gained content since (it
+/// was still running, or the assistant was made to continue it) is checked again. How the host
+/// labels the turn is left out: read from a second process, the same turn can be reported as
+/// interrupted at one moment and as completed at the next.
 pub fn fingerprint(turn_data: &Turn) -> String {
-    collab_core::util::fingerprint(&turn(turn_data, 0, Detail::Full).text)
+    let mut parts: Vec<String> = Vec::new();
+    for item in &turn_data.items {
+        parts.push(match item {
+            Item::UserMessage { text, attachments, .. } => format!("user|{attachments}|{text}"),
+            Item::AgentMessage { text, questions, .. } => format!("said|{text}|{}", questions.join("|")),
+            Item::Plan { text, .. } => format!("plan|{text}"),
+            Item::Command { command, exit_code, output, .. } => format!("run|{command}|{exit_code:?}|{output}"),
+            Item::FileChange { paths, .. } => format!("files|{}", paths.join("|")),
+            Item::ToolCall { server, tool, .. } => format!("tool|{}|{tool}", server.as_deref().unwrap_or("")),
+            Item::WebSearch { query, .. } => format!("search|{query}"),
+            Item::SubAgent { action, prompt, agents, .. } => format!("agents|{action}|{agents}|{}", prompt.as_deref().unwrap_or("")),
+            Item::HookPrompt { text, .. } => format!("hook|{text}"),
+            Item::Compaction { .. } => "compaction".to_string(),
+            Item::Other { type_name, .. } => format!("other|{type_name}"),
+        });
+    }
+    collab_core::util::fingerprint(&parts.join("\n"))
 }
 
 /// Everything in turns `first..=last` (1-based) that a reviewer could have read, unshortened.
@@ -652,9 +670,12 @@ mod tests {
         assert_eq!(fingerprint(&a), fingerprint(&b));
         b.items.push(note("又补了一句"));
         assert_ne!(fingerprint(&a), fingerprint(&b));
-        let mut running = sample();
-        running.status = TurnStatus::InProgress;
-        assert_ne!(fingerprint(&a), fingerprint(&running));
+        // The host's label for the turn is not part of it: a turn that has only just ended can be
+        // read as interrupted first and as completed a moment later.
+        let mut relabelled = sample();
+        relabelled.status = TurnStatus::Interrupted;
+        relabelled.completed_at_ms = Some(9);
+        assert_eq!(fingerprint(&a), fingerprint(&relabelled));
         assert_eq!(turn(&a, 4, Detail::Compact), turn(&a, 4, Detail::Compact), "rendering is deterministic");
     }
 
