@@ -2,6 +2,7 @@
 # Specific release: & ([scriptblock]::Create((irm <url>))) -Version 0.1.0
 # From disk: powershell -File install.ps1 [-Version 0.1.0]
 # Offline: powershell -File install.ps1 -Package <zip> [-Sha256 <hash>]
+# A checksum given with -Sha256 is the one the package has to match, downloaded or not.
 param(
     [string]$Version,
     [string]$Package,
@@ -9,9 +10,12 @@ param(
 )
 
 # Invoke-Expression runs in the caller's scope. Only the invocation outside this
-# child scope knows whether the script has a file to exit from.
+# child scope knows whether the script has a file to exit from. Every command has
+# a type, so asking for it is safe in a strict session; not every command has a path.
 & {
     param($FromPipeline, $Options)
+    # The caller's session may be strict, and parameters that were not passed are read below.
+    Set-StrictMode -Off
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     $exitCode = 1
@@ -20,8 +24,13 @@ param(
     $oldEncoding = $null
     $oldProtocol = $null
     try {
-        $oldEncoding = [Console]::OutputEncoding
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        try {
+            $oldEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        } catch {
+            # A host without a console (the ISE before its first native command) has nothing to set.
+            $oldEncoding = $null
+        }
         $name = 'collaborator-windows-x64.zip'
         $temp = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N'))
         $work = (New-Item -ItemType Directory -Path $temp).FullName
@@ -45,9 +54,11 @@ param(
                 $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
                 [Net.ServicePointManager]::SecurityProtocol = $oldProtocol -bor [Net.SecurityProtocolType]::Tls12
                 Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $zip
-                Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing -OutFile "$zip.sha256"
-                $Sha256 = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
-                $verify = $true
+                if (!$verify) {
+                    Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing -OutFile "$zip.sha256"
+                    $Sha256 = ((Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+                    $verify = $true
+                }
             } catch {
                 # Download failed.
                 throw ([regex]::Unescape('\u4e0b\u8f7d\u5931\u8d25\uff1a') + $_.Exception.Message)
@@ -99,4 +110,4 @@ param(
     } else {
         exit $exitCode
     }
-} ($null -eq $MyInvocation.MyCommand.Path) $PSBoundParameters
+} ($MyInvocation.MyCommand.CommandType -ne 'ExternalScript') $PSBoundParameters

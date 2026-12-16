@@ -69,7 +69,7 @@ impl Plan {
             backend.connections(self.params).await
         }
         .await;
-        if let Err(mut reason) = result {
+        if let Err(reason) = result {
             let mut failed = false;
             for (seat, old) in previous.into_iter().rev() {
                 let restored = match old {
@@ -78,10 +78,7 @@ impl Plan {
                 };
                 failed |= restored.is_err();
             }
-            if failed {
-                reason.push_str("。原来的密钥也没能恢复，请重新填写密钥后再保存。");
-            }
-            return Err(reason);
+            return Err(if failed { unrestored(&reason) } else { reason });
         }
         drop(previous);
         if self.delete_second {
@@ -147,6 +144,12 @@ struct Row {
     key: Option<Secret>,
     revealed: bool,
     status: Status,
+}
+
+/// The reason a save failed, when the keys it had replaced could not be put back either.
+/// System messages often end with their own full stop.
+fn unrestored(reason: &str) -> String {
+    format!("{}。原来的密钥也没能恢复，请重新填写密钥后再保存。", reason.trim_end_matches(['。', '.', ' ']))
 }
 
 fn default_address(kind: Option<ProviderKind>) -> String {

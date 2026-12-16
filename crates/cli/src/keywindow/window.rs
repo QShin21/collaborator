@@ -288,10 +288,11 @@ impl Window {
             self.add(WARNING + offset, "STATIC", "", 0, [88, y + 28, 460, 21])?;
             self.add(KEY_LABEL + offset, "STATIC", "密钥", 0, [38, y + 54, 48, 22])?;
             let key = self.add(KEY + offset, "EDIT", "", edit | ES_PASSWORD as u32, [88, y + 50, 376, 25])?;
-            self.masks[i] = send(key, EM_GETPASSWORDCHAR, 0) as usize;
-            if self.masks[i] == 0 {
-                return None;
-            }
+            // Whatever the system answers, a hidden key is never drawn in the clear.
+            self.masks[i] = match send(key, EM_GETPASSWORDCHAR, 0) as usize {
+                0 => '*' as usize,
+                mask => mask,
+            };
             self.add(TOGGLE + offset, "BUTTON", "", WS_TABSTOP, [472, y + 48, 76, 29])?;
             self.add(TEST + offset, "BUTTON", "", WS_TABSTOP, [88, y + 85, 102, 30])?;
             self.add(RESULT + offset, "EDIT", "", (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32, [202, y + 88, 346, 42])?;

@@ -471,3 +471,11 @@ async fn an_answer_only_applies_to_the_pending_confirmation() {
     check_error(&mut form, "请填写监督方 1 的密钥。", Field::Key(0));
     assert_eq!(*backend.calls.borrow(), ["read"]);
 }
+
+#[test]
+fn a_reason_that_ends_with_its_own_full_stop_is_not_given_a_second_one() {
+    for reason in ["拒绝访问。", "Access is denied. ", "拒绝访问"] {
+        let message = unrestored(reason);
+        assert!(message.ends_with("。原来的密钥也没能恢复，请重新填写密钥后再保存。") && !message.contains("。。") && !message.contains(".。"), "{message}");
+    }
+}
