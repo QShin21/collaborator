@@ -298,13 +298,23 @@ fn asked(app: &App, thread: &ThreadRow, names: &[(Seat, String)]) -> Result<Valu
         s::ROUND_FAILED => Some("这次提问未能完成，请重试。".to_string()),
         _ => None,
     };
+    // The page shows who could not answer and why; the record only has the seat and the code.
+    let mut asked = round.detail.get("asked").cloned().unwrap_or(Value::Null);
+    if let Some(failed) = asked.get_mut("failed").and_then(Value::as_array_mut) {
+        for entry in failed {
+            let seat = entry.get("seat").and_then(Value::as_u64).unwrap_or(0) as Seat;
+            let reason = reason_for(entry.get("code").and_then(Value::as_str).unwrap_or_default());
+            entry["name"] = json!(name_of(names, seat));
+            entry["reason"] = json!(reason);
+        }
+    }
     Ok(json!({
         "round_id": round.id,
         "question": round.question,
         "status": round.status,
         "busy": round.status == s::ROUND_RUNNING,
         "note": note,
-        "asked": round.detail.get("asked"),
+        "asked": asked,
         "created_ms": round.created_ms,
     }))
 }

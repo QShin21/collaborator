@@ -1507,7 +1507,9 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     camera.watch(&bench);
     let mut talk = Talk::new(&bench, "th-1");
     talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
-    samples.keep("panel.plans-proposed", bench.snapshot("th-1"));
+    let snap = bench.snapshot("th-1");
+    samples.panel("review-detail.proposal", &bench, "review_detail", "th-1", json!({ "round_id": snap["plans"]["proposal_round"] })).await;
+    samples.keep("panel.plans-proposed", snap);
     talk.answers(vec![said("我的方案：把进度记在内存里，导完一批提交一次。可以吗？")]).await;
     let snap = bench.snapshot("th-1");
     samples.keep("panel.plans-compared", snap.clone());
@@ -1598,7 +1600,18 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         .answer(1, Kind::Intake, new_task())
         .answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
         .answer(2, Kind::Quick, quick("continue", "on_track", "正常"))
-        .script(1, Kind::Answer, camera.then("panel.ask-busy", json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] })))
+        .script(1, Kind::Answer, {
+            // The first reviewer answers the first two questions and is down for the third.
+            let (camera, questions) = (camera.clone(), AtomicU32::new(0));
+            move |_: &Ask| match questions.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    camera.shoot("panel.ask-busy", "th-1");
+                    Ok(json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] }))
+                }
+                1 => Ok(json!({ "answer": "两个进程同时导入时，可能同时推进同一个游标。", "caveats": ["没有看到并发导入的代码"] })),
+                _ => Err(Failure::new("server", "500")),
+            }
+        })
         .answer(2, Kind::Answer, json!({ "answer": "建议按文件哈希记录进度。", "caveats": [] }))
         .answer(1, Kind::AnswerSynthesis, json!({ "differences": ["一家按文件名，一家按哈希"], "agree": false, "answer": "两种都可行；按哈希更稳，按文件名更简单。", "caveats": ["没看到表结构"] }))
         .answer(1, Kind::Review, strict_review())
@@ -1612,10 +1625,15 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     camera.develop(&mut samples);
     samples.panel("convene.started", &bench, "convene", "th-1", json!({ "focus": "重点看并发导入" })).await;
     samples.keep("panel.review-single", bench.snapshot("th-1"));
-    bench.models.replace(1, Kind::Answer, Err(Failure::new("server", "500")));
-    bench.models.replace(2, Kind::Answer, Err(Failure::new("server", "500")));
+    bench.models.replace(2, Kind::Answer, Err(Failure::new("timeout", "no answer in 60 s")));
     bench.panel("ask", "th-1", json!({ "question": "还有别的风险吗？" })).await.unwrap();
-    samples.keep("panel.ask-failed", bench.snapshot("th-1"));
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["ask"]["status"].as_str(), snap["ask"]["asked"]["failed"][0]["reason"].as_str()), (Some("partial"), Some("连接超时")), "{}", snap["ask"]);
+    samples.keep("panel.ask-partial", snap);
+    bench.panel("ask", "th-1", json!({ "question": "回滚到哪一步最稳妥？" })).await.unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["ask"]["status"].as_str(), snap["ask"]["note"].as_str()), (Some("failed"), Some("这次提问未能完成，请重试。")), "{}", snap["ask"]);
+    samples.keep("panel.ask-failed", snap);
 
     // A reviewer proposes another goal than the one the user confirmed.
     let models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up()).answer(
@@ -1862,6 +1880,6 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         let shot = &samples.0.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} was not taken")).1;
         assert_eq!(shot.pointer(what), Some(&shown), "{name} {what}");
     }
-    assert_eq!(samples.0.len(), 74);
+    assert_eq!(samples.0.len(), 76);
     samples.write();
 }

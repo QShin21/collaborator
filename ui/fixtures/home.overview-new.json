@@ -1,6 +1,6 @@
 {
   "page": "home",
-  "now_ms": 1797444819041,
+  "now_ms": 1797445351890,
   "setup_complete": false,
   "settings": {
     "setup_complete": false,
@@ -28,7 +28,7 @@
     {
       "title": null,
       "cwd": null,
-      "last_event_ms": 1797444819037,
+      "last_event_ms": 1797445351887,
       "cost_usd": 0.0,
       "paused": false,
       "verdict": null,
@@ -40,6 +40,6 @@
     "daily_cap_usd": null,
     "used_up": false
   },
-  "last_event_ms": 1797444819037,
+  "last_event_ms": 1797445351887,
   "ok": true
 }

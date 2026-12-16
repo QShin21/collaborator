@@ -2,8 +2,8 @@
   "app_version": "0.1.0",
   "protocol": 1,
   "pid": 4242,
-  "started_ms": 1797444818868,
-  "now_ms": 1797444818913,
+  "started_ms": 1797445351713,
+  "now_ms": 1797445351758,
   "data_dir": "C:\\Users\\me\\AppData\\Local\\Collaborator",
   "database": {
     "threads": 1,
@@ -11,7 +11,7 @@
     "schema": 1
   },
   "pending_events": 0,
-  "last_event_ms": 1797444818899,
+  "last_event_ms": 1797445351743,
   "host": {
     "codex_path": null,
     "codex_home": null,

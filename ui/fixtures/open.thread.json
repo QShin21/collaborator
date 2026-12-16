@@ -1,8 +1,8 @@
 {
-  "token": "c1.74682d31.796569c249abbc70c05532821a83b9d1",
+  "token": "c1.74682d31.a4a2340e54de59ec7b1de04464859c5f",
   "snapshot": {
     "version": 27,
-    "now_ms": 1797444818892,
+    "now_ms": 1797445351737,
     "setup_complete": true,
     "known": true,
     "scope": "ready",
@@ -30,8 +30,8 @@
       "status": {
         "code": "checked",
         "turn": 2,
-        "at_ms": 1797444818888,
-        "text": "第 2 轮已检查 02:13"
+        "at_ms": 1797445351733,
+        "text": "第 2 轮已检查 02:22"
       },
       "stale_note": null
     },
@@ -58,7 +58,7 @@
         "round_id": 1,
         "turn": 2,
         "stale": false,
-        "created_ms": 1797444818890,
+        "created_ms": 1797445351735,
         "decided_ms": null
       }
     ],
@@ -192,8 +192,8 @@
           "status": "done",
           "summary": "方向偏了：这一轮在优化查询，而目标是断点续传",
           "question": "",
-          "created_ms": 1797444818888,
-          "finished_ms": 1797444818890
+          "created_ms": 1797445351733,
+          "finished_ms": 1797445351735
         }
       ]
     },
@@ -225,7 +225,7 @@
     "turns_seen": 2,
     "send_from_turn": 1,
     "events": 4,
-    "last_event_ms": 1797444818886,
+    "last_event_ms": 1797445351731,
     "paused": false,
     "auto_relay": true,
     "auto_gate": false

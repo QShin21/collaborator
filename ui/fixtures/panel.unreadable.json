@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "now_ms": 1797444819060,
+  "now_ms": 1797445351910,
   "setup_complete": true,
   "known": true,
   "scope": "unreadable",
@@ -69,7 +69,7 @@
   "turns_seen": 0,
   "send_from_turn": null,
   "events": 1,
-  "last_event_ms": 1797444819057,
+  "last_event_ms": 1797445351906,
   "paused": false,
   "auto_relay": true,
   "auto_gate": false
