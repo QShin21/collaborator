@@ -1,0 +1,1428 @@
+//! Typed access to the database.
+
+use crate::Result;
+use crate::schema;
+use collab_core::review::{DecisionOption, Seat};
+use collab_core::settings::Settings;
+use collab_core::state::TaskState;
+use collab_core::transcript::{ThreadOrigin, TurnStatus};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// String values of the status-like columns, in one place.
+pub mod s {
+    pub const CHECK_NONE: &str = "none";
+    pub const CHECK_RUNNING: &str = "running";
+    pub const CHECK_DONE: &str = "done";
+    pub const CHECK_FAILED: &str = "failed";
+    pub const CHECK_SKIPPED: &str = "skipped";
+
+    pub const ROUND_RUNNING: &str = "running";
+    pub const ROUND_DONE: &str = "done";
+    /// Only some reviewers answered.
+    pub const ROUND_PARTIAL: &str = "partial";
+    /// The reviewers answered but their opinions could not be merged.
+    pub const ROUND_SYNTHESIS_FAILED: &str = "synthesis_failed";
+    pub const ROUND_FAILED: &str = "failed";
+
+    pub const ROUND_KIND_REVIEW: &str = "review";
+    pub const ROUND_KIND_PROPOSAL: &str = "proposal";
+    pub const ROUND_KIND_ASK: &str = "ask";
+    pub const ROUND_KIND_RELAY: &str = "relay";
+    pub const ROUND_KIND_GATE: &str = "gate";
+
+    pub const ADVICE_NEXT_STEP: &str = "next_step";
+    pub const ADVICE_REWORK: &str = "rework";
+    pub const ADVICE_CONCLUSION: &str = "conclusion";
+
+    pub const ADVICE_NEW: &str = "new";
+    pub const ADVICE_SENT: &str = "sent";
+    pub const ADVICE_DRAFTED: &str = "drafted";
+    pub const ADVICE_RELAYED: &str = "relayed";
+    pub const ADVICE_SUPERSEDED: &str = "superseded";
+
+    pub const DECISION_CHOICE: &str = "choice";
+    pub const DECISION_GOAL_CHANGE: &str = "goal_change";
+
+    pub const DECISION_PENDING: &str = "pending";
+    pub const DECISION_SENT: &str = "sent";
+    pub const DECISION_DRAFTED: &str = "drafted";
+    pub const DECISION_RECORDED: &str = "recorded";
+    pub const DECISION_SELF: &str = "self";
+    pub const DECISION_SUPERSEDED: &str = "superseded";
+
+    pub const FOLLOW_UNKNOWN: &str = "unknown";
+    pub const FOLLOW_FOLLOWED: &str = "followed";
+    pub const FOLLOW_NOT_FOLLOWED: &str = "not_followed";
+
+    pub const JOB_QUEUED: &str = "queued";
+    pub const JOB_RUNNING: &str = "running";
+    pub const JOB_DONE: &str = "done";
+    pub const JOB_FAILED: &str = "failed";
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+/// Per-thread facts that do not deserve a column of their own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ThreadExtra {
+    /// When the automatic gate sent the assistant back to work (Unix ms), newest last.
+    #[serde(default)]
+    pub gate_blocks_ms: Vec<i64>,
+    /// The user turn in which the gate last blocked; it blocks at most once per user turn.
+    #[serde(default)]
+    pub gate_last_turn: Option<String>,
+    /// What the gate is doing right now, for the "正在进行" line: `waiting`, `timed_out`, `blocked`.
+    #[serde(default)]
+    pub gate_phase: Option<String>,
+    #[serde(default)]
+    pub gate_since_ms: Option<i64>,
+    /// The turn (1-based) in which the goal last changed, when it changed after the first turn.
+    #[serde(default)]
+    pub goal_changed_turn: Option<u32>,
+    /// The latest automatic relay, for the line under "建议下一步".
+    #[serde(default)]
+    pub last_relay_round: Option<i64>,
+    /// The host reports this conversation as coordinated in the cloud.
+    #[serde(default)]
+    pub cloud: bool,
+    /// The newest user message has been looked at for "is this a new task" up to this turn id.
+    #[serde(default)]
+    pub intake_done_turn: Option<String>,
+    /// History could not be read on the last attempt; the reason, for the panel.
+    #[serde(default)]
+    pub history_error: Option<String>,
+    /// Turn id of the turn currently running, as far as events tell.
+    #[serde(default)]
+    pub active_turn: Option<String>,
+    /// A short description of what the assistant is doing in the running turn.
+    #[serde(default)]
+    pub now_doing: Option<String>,
+    #[serde(default)]
+    pub active_since_ms: Option<i64>,
+    /// The host's own record of the conversation (a JSONL file), read when the history service
+    /// cannot be used.
+    #[serde(default)]
+    pub transcript_path: Option<String>,
+    /// The model the host uses in this conversation, as last reported.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadRow {
+    pub thread_id: String,
+    pub session_id: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub origin: ThreadOrigin,
+    pub parent_thread_id: Option<String>,
+    pub forked_from: Option<String>,
+    pub codex_home: Option<String>,
+    pub first_seen_ms: i64,
+    pub last_event_ms: i64,
+    pub paused: bool,
+    pub send_from_turn: Option<u32>,
+    pub state: TaskState,
+    pub version: i64,
+    pub turns_seen: u32,
+    pub last_review_turn: u32,
+    pub relay_notified: bool,
+    pub extra: ThreadExtra,
+}
+
+/// What is known about a thread when an event for it arrives.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadSeed<'a> {
+    pub thread_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub codex_home: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// What the host says about a thread, learned by reading its history.
+#[derive(Debug, Clone, Default)]
+pub struct ThreadMeta<'a> {
+    pub title: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub origin: ThreadOrigin,
+    pub parent_thread_id: Option<&'a str>,
+    pub forked_from: Option<&'a str>,
+    pub turns_seen: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub name: String,
+    pub turn_id: Option<String>,
+    pub received_ms: i64,
+    pub delivery: String,
+    pub detail: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnRow {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub number: u32,
+    pub status: TurnStatus,
+    pub started_ms: Option<i64>,
+    pub completed_ms: Option<i64>,
+    pub goal_version: u32,
+    pub check_status: String,
+    pub check_error: Option<String>,
+    pub checked_ms: Option<i64>,
+    pub fingerprint: Option<String>,
+    pub merged: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub kind: String,
+    pub trigger: String,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub status: String,
+    pub summary: String,
+    pub question: String,
+    pub detail: Value,
+    pub created_ms: i64,
+    pub finished_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewCall<'a> {
+    pub thread_id: &'a str,
+    pub round_id: Option<i64>,
+    pub kind: &'a str,
+    pub seat: Seat,
+    pub model: &'a str,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub ok: bool,
+    pub error: Option<&'a str>,
+    pub output: Option<&'a Value>,
+    pub created_ms: i64,
+    pub duration_ms: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub round_id: Option<i64>,
+    pub kind: String,
+    pub seat: Seat,
+    pub model: String,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub output: Option<Value>,
+    pub created_ms: i64,
+    pub duration_ms: i64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewAdvice<'a> {
+    pub thread_id: &'a str,
+    pub kind: &'a str,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub round_id: Option<i64>,
+    pub text: &'a str,
+    pub done_when: &'a str,
+    pub basis: &'a str,
+    pub seats: &'a [Seat],
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AdviceRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub kind: String,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub round_id: Option<i64>,
+    pub text: String,
+    pub done_when: String,
+    pub basis: String,
+    pub seats: Vec<Seat>,
+    pub state: String,
+    pub created_ms: i64,
+    pub delivered_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewDecision<'a> {
+    pub thread_id: &'a str,
+    pub round_id: Option<i64>,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub kind: &'a str,
+    pub question: &'a str,
+    pub options: &'a [DecisionOption],
+    pub recommended: Option<usize>,
+    pub why: &'a str,
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DecisionRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub round_id: Option<i64>,
+    pub turn_number: u32,
+    pub goal_version: u32,
+    pub kind: String,
+    pub question: String,
+    pub options: Vec<DecisionOption>,
+    pub recommended: Option<usize>,
+    pub why: String,
+    pub status: String,
+    pub chosen: Option<usize>,
+    pub follow: String,
+    pub created_ms: i64,
+    pub decided_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    pub id: i64,
+    pub thread_id: String,
+    pub kind: String,
+    pub payload: Value,
+    pub status: String,
+    pub created_ms: i64,
+}
+
+/// A line for the chat, with the short form used when several are merged into one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Notice {
+    pub text: String,
+    pub short: String,
+}
+
+impl Notice {
+    pub fn new(text: impl Into<String>, short: impl Into<String>) -> Notice {
+        Notice { text: text.into(), short: short.into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SeatUsage {
+    pub seat: Seat,
+    pub tokens: u64,
+    pub cost_usd: f64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub last_event_ms: i64,
+    pub cost_usd: f64,
+    pub paused: bool,
+}
+
+fn origin_str(o: ThreadOrigin) -> &'static str {
+    match o {
+        ThreadOrigin::Interactive => "interactive",
+        ThreadOrigin::SubAgent => "sub_agent",
+        ThreadOrigin::Exec => "exec",
+        ThreadOrigin::Unknown => "unknown",
+    }
+}
+
+fn parse_origin(s: &str) -> ThreadOrigin {
+    match s {
+        "interactive" => ThreadOrigin::Interactive,
+        "sub_agent" => ThreadOrigin::SubAgent,
+        "exec" => ThreadOrigin::Exec,
+        _ => ThreadOrigin::Unknown,
+    }
+}
+
+fn turn_status_str(s: TurnStatus) -> &'static str {
+    match s {
+        TurnStatus::InProgress => "in_progress",
+        TurnStatus::Completed => "completed",
+        TurnStatus::Interrupted => "interrupted",
+        TurnStatus::Failed => "failed",
+    }
+}
+
+fn parse_turn_status(s: &str) -> TurnStatus {
+    match s {
+        "in_progress" => TurnStatus::InProgress,
+        "interrupted" => TurnStatus::Interrupted,
+        "failed" => TurnStatus::Failed,
+        _ => TurnStatus::Completed,
+    }
+}
+
+fn seats_str(seats: &[Seat]) -> String {
+    let mut sorted: Vec<Seat> = seats.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn parse_seats(s: &str) -> Vec<Seat> {
+    s.split(',').filter_map(|p| p.trim().parse().ok()).collect()
+}
+
+fn json_or_default<T: DeserializeOwned + Default>(text: &str) -> T {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+const THREAD_COLUMNS: &str = "thread_id, session_id, cwd, title, origin, parent_thread_id, forked_from, codex_home, first_seen_ms, \
+     last_event_ms, paused, send_from_turn, state_json, version, turns_seen, last_review_turn, relay_notified, extra_json";
+
+fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadRow> {
+    Ok(ThreadRow {
+        thread_id: r.get(0)?,
+        session_id: r.get(1)?,
+        cwd: r.get(2)?,
+        title: r.get(3)?,
+        origin: parse_origin(&r.get::<_, String>(4)?),
+        parent_thread_id: r.get(5)?,
+        forked_from: r.get(6)?,
+        codex_home: r.get(7)?,
+        first_seen_ms: r.get(8)?,
+        last_event_ms: r.get(9)?,
+        paused: r.get::<_, i64>(10)? != 0,
+        send_from_turn: r.get::<_, Option<i64>>(11)?.map(|n| n as u32),
+        state: json_or_default(&r.get::<_, String>(12)?),
+        version: r.get(13)?,
+        turns_seen: r.get::<_, i64>(14)? as u32,
+        last_review_turn: r.get::<_, i64>(15)? as u32,
+        relay_notified: r.get::<_, i64>(16)? != 0,
+        extra: json_or_default(&r.get::<_, String>(17)?),
+    })
+}
+
+const TURN_COLUMNS: &str =
+    "thread_id, turn_id, number, status, started_ms, completed_ms, goal_version, check_status, check_error, checked_ms, fingerprint, merged_json";
+
+fn turn_from_row(r: &Row<'_>) -> rusqlite::Result<TurnRow> {
+    Ok(TurnRow {
+        thread_id: r.get(0)?,
+        turn_id: r.get(1)?,
+        number: r.get::<_, i64>(2)? as u32,
+        status: parse_turn_status(&r.get::<_, String>(3)?),
+        started_ms: r.get(4)?,
+        completed_ms: r.get(5)?,
+        goal_version: r.get::<_, i64>(6)? as u32,
+        check_status: r.get(7)?,
+        check_error: r.get(8)?,
+        checked_ms: r.get(9)?,
+        fingerprint: r.get(10)?,
+        merged: r.get::<_, Option<String>>(11)?.and_then(|t| serde_json::from_str(&t).ok()),
+    })
+}
+
+const ROUND_COLUMNS: &str = "id, thread_id, kind, trigger, turn_number, goal_version, status, summary, question, detail_json, created_ms, finished_ms";
+
+fn round_from_row(r: &Row<'_>) -> rusqlite::Result<RoundRow> {
+    Ok(RoundRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        kind: r.get(2)?,
+        trigger: r.get(3)?,
+        turn_number: r.get::<_, i64>(4)? as u32,
+        goal_version: r.get::<_, i64>(5)? as u32,
+        status: r.get(6)?,
+        summary: r.get(7)?,
+        question: r.get(8)?,
+        detail: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or(Value::Null),
+        created_ms: r.get(10)?,
+        finished_ms: r.get(11)?,
+    })
+}
+
+const CALL_COLUMNS: &str = "id, thread_id, round_id, kind, seat, model, turn_number, goal_version, ok, error, output_json, created_ms, duration_ms, \
+     input_tokens, output_tokens, cached_tokens, cost_usd";
+
+fn call_from_row(r: &Row<'_>) -> rusqlite::Result<CallRow> {
+    Ok(CallRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        round_id: r.get(2)?,
+        kind: r.get(3)?,
+        seat: r.get::<_, i64>(4)? as Seat,
+        model: r.get(5)?,
+        turn_number: r.get::<_, i64>(6)? as u32,
+        goal_version: r.get::<_, i64>(7)? as u32,
+        ok: r.get::<_, i64>(8)? != 0,
+        error: r.get(9)?,
+        output: r.get::<_, Option<String>>(10)?.and_then(|t| serde_json::from_str(&t).ok()),
+        created_ms: r.get(11)?,
+        duration_ms: r.get(12)?,
+        input_tokens: r.get::<_, i64>(13)? as u64,
+        output_tokens: r.get::<_, i64>(14)? as u64,
+        cached_tokens: r.get::<_, i64>(15)? as u64,
+        cost_usd: r.get(16)?,
+    })
+}
+
+const ADVICE_COLUMNS: &str = "id, thread_id, kind, turn_number, goal_version, round_id, text, done_when, basis, seats, state, created_ms, delivered_ms";
+
+fn advice_from_row(r: &Row<'_>) -> rusqlite::Result<AdviceRow> {
+    Ok(AdviceRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        kind: r.get(2)?,
+        turn_number: r.get::<_, i64>(3)? as u32,
+        goal_version: r.get::<_, i64>(4)? as u32,
+        round_id: r.get(5)?,
+        text: r.get(6)?,
+        done_when: r.get(7)?,
+        basis: r.get(8)?,
+        seats: parse_seats(&r.get::<_, String>(9)?),
+        state: r.get(10)?,
+        created_ms: r.get(11)?,
+        delivered_ms: r.get(12)?,
+    })
+}
+
+const DECISION_COLUMNS: &str =
+    "id, thread_id, round_id, turn_number, goal_version, kind, question, options_json, recommended, why, status, chosen, follow, created_ms, decided_ms";
+
+fn decision_from_row(r: &Row<'_>) -> rusqlite::Result<DecisionRow> {
+    Ok(DecisionRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        round_id: r.get(2)?,
+        turn_number: r.get::<_, i64>(3)? as u32,
+        goal_version: r.get::<_, i64>(4)? as u32,
+        kind: r.get(5)?,
+        question: r.get(6)?,
+        options: json_or_default(&r.get::<_, String>(7)?),
+        recommended: r.get::<_, Option<i64>>(8)?.map(|n| n as usize),
+        why: r.get(9)?,
+        status: r.get(10)?,
+        chosen: r.get::<_, Option<i64>>(11)?.map(|n| n as usize),
+        follow: r.get(12)?,
+        created_ms: r.get(13)?,
+        decided_ms: r.get(14)?,
+    })
+}
+
+impl Store {
+    /// Open (creating if needed) the database at `path` and bring its schema up to date.
+    pub fn open(path: &Path) -> Result<Store> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::prepare(conn, true)
+    }
+
+    pub fn open_in_memory() -> Result<Store> {
+        Self::prepare(Connection::open_in_memory()?, false)
+    }
+
+    fn prepare(mut conn: Connection, on_disk: bool) -> Result<Store> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        if on_disk {
+            // WAL lets `doctor` and the key window read while the worker writes.
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        schema::migrate(&mut conn)?;
+        Ok(Store { conn: Mutex::new(conn) })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn().query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    // ---- settings and small values ---------------------------------------------------------
+
+    pub fn get_value<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let text: Option<String> = self.conn().query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional()?;
+        Ok(match text {
+            Some(t) => Some(serde_json::from_str(&t)?),
+            None => None,
+        })
+    }
+
+    pub fn set_value<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let text = serde_json::to_string(value)?;
+        self.conn().execute("INSERT INTO setting (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, text])?;
+        Ok(())
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        Ok(self.get_value::<Settings>("settings")?.unwrap_or_default())
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.set_value("settings", settings)
+    }
+
+    pub fn log_consent(&self, at_ms: i64, what: &str) -> Result<()> {
+        self.conn().execute("INSERT INTO consent_log (at_ms, what) VALUES (?1, ?2)", params![at_ms, what])?;
+        Ok(())
+    }
+
+    // ---- threads ---------------------------------------------------------------------------
+
+    /// Register a thread on its first event, or refresh what an event tells about it.
+    /// Returns the row and whether it was created by this call.
+    pub fn touch_thread(&self, seed: &ThreadSeed<'_>) -> Result<(ThreadRow, bool)> {
+        let conn = self.conn();
+        let created = conn.execute(
+            "INSERT INTO thread (thread_id, session_id, cwd, codex_home, first_seen_ms, last_event_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT (thread_id) DO NOTHING",
+            params![seed.thread_id, seed.session_id, seed.cwd, seed.codex_home, seed.now_ms],
+        )? == 1;
+        if !created {
+            conn.execute(
+                "UPDATE thread SET last_event_ms = MAX(last_event_ms, ?2), session_id = COALESCE(?3, session_id), cwd = COALESCE(?4, cwd),
+                        codex_home = COALESCE(?5, codex_home)
+                 WHERE thread_id = ?1",
+                params![seed.thread_id, seed.now_ms, seed.session_id, seed.cwd, seed.codex_home],
+            )?;
+        }
+        let row = conn.query_row(&format!("SELECT {THREAD_COLUMNS} FROM thread WHERE thread_id = ?1"), [seed.thread_id], thread_from_row)?;
+        Ok((row, created))
+    }
+
+    pub fn thread(&self, thread_id: &str) -> Result<Option<ThreadRow>> {
+        Ok(self.conn().query_row(&format!("SELECT {THREAD_COLUMNS} FROM thread WHERE thread_id = ?1"), [thread_id], thread_from_row).optional()?)
+    }
+
+    pub fn set_thread_meta(&self, thread_id: &str, meta: &ThreadMeta<'_>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE thread SET title = COALESCE(?2, title), cwd = COALESCE(?3, cwd), origin = ?4, parent_thread_id = COALESCE(?5, parent_thread_id),
+                    forked_from = COALESCE(?6, forked_from), turns_seen = MAX(turns_seen, ?7)
+             WHERE thread_id = ?1",
+            params![thread_id, meta.title, meta.cwd, origin_str(meta.origin), meta.parent_thread_id, meta.forked_from, meta.turns_seen],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_paused(&self, thread_id: &str, paused: bool) -> Result<()> {
+        self.conn().execute("UPDATE thread SET paused = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, paused as i64])?;
+        Ok(())
+    }
+
+    /// Set the first turn that may be sent to reviewers. `None` forbids sending anything.
+    pub fn set_send_from_turn(&self, thread_id: &str, turn: Option<u32>) -> Result<()> {
+        self.conn().execute("UPDATE thread SET send_from_turn = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, turn])?;
+        Ok(())
+    }
+
+    pub fn save_state(&self, thread_id: &str, state: &TaskState) -> Result<()> {
+        let text = serde_json::to_string(state)?;
+        self.conn().execute("UPDATE thread SET state_json = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, text])?;
+        Ok(())
+    }
+
+    pub fn save_extra(&self, thread_id: &str, extra: &ThreadExtra) -> Result<()> {
+        let text = serde_json::to_string(extra)?;
+        self.conn().execute("UPDATE thread SET extra_json = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, text])?;
+        Ok(())
+    }
+
+    pub fn set_last_review_turn(&self, thread_id: &str, turn: u32) -> Result<()> {
+        self.conn().execute("UPDATE thread SET last_review_turn = ?2 WHERE thread_id = ?1", params![thread_id, turn])?;
+        Ok(())
+    }
+
+    pub fn set_relay_notified(&self, thread_id: &str) -> Result<()> {
+        self.conn().execute("UPDATE thread SET relay_notified = 1 WHERE thread_id = ?1", [thread_id])?;
+        Ok(())
+    }
+
+    /// Tell the panel that something about this thread changed.
+    pub fn bump(&self, thread_id: &str) -> Result<()> {
+        self.conn().execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        Ok(())
+    }
+
+    pub fn thread_version(&self, thread_id: &str) -> Result<i64> {
+        Ok(self.conn().query_row("SELECT version FROM thread WHERE thread_id = ?1", [thread_id], |r| r.get(0)).optional()?.unwrap_or(-1))
+    }
+
+    pub fn thread_count(&self) -> Result<u64> {
+        Ok(self.conn().query_row("SELECT COUNT(*) FROM thread", [], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    /// Threads with a parent are sub-agents and never listed.
+    pub fn recent_threads(&self, limit: u32) -> Result<Vec<ThreadSummary>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT t.thread_id, t.title, t.cwd, t.last_event_ms, t.paused, COALESCE((SELECT SUM(cost_usd) FROM call c WHERE c.thread_id = t.thread_id), 0)
+             FROM thread t WHERE t.parent_thread_id IS NULL AND t.origin != 'sub_agent' ORDER BY t.last_event_ms DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(ThreadSummary {
+                thread_id: r.get(0)?,
+                title: r.get(1)?,
+                cwd: r.get(2)?,
+                last_event_ms: r.get(3)?,
+                paused: r.get::<_, i64>(4)? != 0,
+                cost_usd: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Thread ids that had an event at or after `since_ms`.
+    pub fn threads_active_since(&self, since_ms: i64) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT thread_id FROM thread WHERE last_event_ms >= ?1 ORDER BY last_event_ms DESC")?;
+        let rows = stmt.query_map([since_ms], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---- events ----------------------------------------------------------------------------
+
+    pub fn add_event(&self, thread_id: &str, name: &str, turn_id: Option<&str>, received_ms: i64, delivery: &str, detail: &Value) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO event (thread_id, name, turn_id, received_ms, delivery, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![thread_id, name, turn_id, received_ms, delivery, detail.to_string()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn events(&self, thread_id: &str, limit: u32) -> Result<Vec<EventRow>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT id, thread_id, name, turn_id, received_ms, delivery, detail FROM event WHERE thread_id = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![thread_id, limit], |r| {
+            Ok(EventRow {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                name: r.get(2)?,
+                turn_id: r.get(3)?,
+                received_ms: r.get(4)?,
+                delivery: r.get(5)?,
+                detail: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+            })
+        })?;
+        let mut events = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        events.reverse();
+        Ok(events)
+    }
+
+    pub fn last_event_ms(&self) -> Result<Option<i64>> {
+        Ok(self.conn().query_row("SELECT MAX(received_ms) FROM event", [], |r| r.get(0))?)
+    }
+
+    pub fn event_count(&self, thread_id: &str) -> Result<u64> {
+        Ok(self.conn().query_row("SELECT COUNT(*) FROM event WHERE thread_id = ?1", [thread_id], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    // ---- turns -----------------------------------------------------------------------------
+
+    /// Record a turn seen in the history. An existing row keeps its check result.
+    pub fn upsert_turn(&self, thread_id: &str, turn_id: &str, number: u32, status: TurnStatus, started_ms: Option<i64>, completed_ms: Option<i64>) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO turn (thread_id, turn_id, number, status, started_ms, completed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (thread_id, turn_id) DO UPDATE SET number = excluded.number, status = excluded.status,
+                 started_ms = COALESCE(excluded.started_ms, started_ms), completed_ms = COALESCE(excluded.completed_ms, completed_ms)",
+            params![thread_id, turn_id, number, turn_status_str(status), started_ms, completed_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn turn(&self, thread_id: &str, turn_id: &str) -> Result<Option<TurnRow>> {
+        Ok(self
+            .conn()
+            .query_row(&format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 AND turn_id = ?2"), params![thread_id, turn_id], turn_from_row)
+            .optional()?)
+    }
+
+    pub fn turns(&self, thread_id: &str) -> Result<Vec<TurnRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 ORDER BY number"))?;
+        let rows = stmt.query_map([thread_id], turn_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The most recent turn whose check finished, if any.
+    pub fn last_checked_turn(&self, thread_id: &str) -> Result<Option<TurnRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 AND check_status = 'done' ORDER BY number DESC LIMIT 1"),
+                [thread_id],
+                turn_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn set_turn_check(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        status: &str,
+        error: Option<&str>,
+        fingerprint: Option<&str>,
+        merged: Option<&Value>,
+        goal_version: u32,
+        now_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE turn SET check_status = ?3, check_error = ?4, fingerprint = COALESCE(?5, fingerprint), merged_json = COALESCE(?6, merged_json),
+                    goal_version = ?7, checked_ms = ?8
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id, status, error, fingerprint, merged.map(|m| m.to_string()), goal_version, now_ms],
+        )?;
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        Ok(())
+    }
+
+    // ---- rounds and calls ------------------------------------------------------------------
+
+    pub fn add_round(&self, thread_id: &str, kind: &str, trigger: &str, turn_number: u32, goal_version: u32, question: &str, now_ms: i64) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO round (thread_id, kind, trigger, turn_number, goal_version, status, question, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7)",
+            params![thread_id, kind, trigger, turn_number, goal_version, question, now_ms],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        Ok(id)
+    }
+
+    pub fn finish_round(&self, round_id: i64, status: &str, summary: &str, detail: &Value, now_ms: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE round SET status = ?2, summary = ?3, detail_json = ?4, finished_ms = ?5 WHERE id = ?1",
+            params![round_id, status, summary, detail.to_string(), now_ms],
+        )?;
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM round WHERE id = ?1)", [round_id])?;
+        Ok(())
+    }
+
+    pub fn round(&self, round_id: i64) -> Result<Option<RoundRow>> {
+        Ok(self.conn().query_row(&format!("SELECT {ROUND_COLUMNS} FROM round WHERE id = ?1"), [round_id], round_from_row).optional()?)
+    }
+
+    /// Rounds of a thread, newest first. `before_id` pages backwards.
+    pub fn rounds(&self, thread_id: &str, kinds: &[&str], before_id: Option<i64>, limit: u32) -> Result<Vec<RoundRow>> {
+        let conn = self.conn();
+        let kind_list = kinds.iter().map(|k| format!("'{}'", k.replace('\'', ""))).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT {ROUND_COLUMNS} FROM round WHERE thread_id = ?1 AND kind IN ({kind_list}) AND id < ?2 ORDER BY id DESC LIMIT ?3");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![thread_id, before_id.unwrap_or(i64::MAX), limit], round_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn round_count(&self, thread_id: &str, kinds: &[&str]) -> Result<u64> {
+        let kind_list = kinds.iter().map(|k| format!("'{}'", k.replace('\'', ""))).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT COUNT(*) FROM round WHERE thread_id = ?1 AND kind IN ({kind_list})");
+        Ok(self.conn().query_row(&sql, [thread_id], |r| r.get::<_, i64>(0))? as u64)
+    }
+
+    /// Rounds that were running when the worker stopped can never finish; mark them failed.
+    pub fn fail_unfinished_rounds(&self, now_ms: i64) -> Result<usize> {
+        Ok(self.conn().execute("UPDATE round SET status = 'failed', finished_ms = ?1 WHERE status = 'running'", [now_ms])?)
+    }
+
+    pub fn add_call(&self, call: &NewCall<'_>) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO call (thread_id, round_id, kind, seat, model, turn_number, goal_version, ok, error, output_json, created_ms, duration_ms,
+                               input_tokens, output_tokens, cached_tokens, cost_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                call.thread_id,
+                call.round_id,
+                call.kind,
+                call.seat,
+                call.model,
+                call.turn_number,
+                call.goal_version,
+                call.ok as i64,
+                call.error,
+                call.output.map(|o| o.to_string()),
+                call.created_ms,
+                call.duration_ms,
+                call.input_tokens as i64,
+                call.output_tokens as i64,
+                call.cached_tokens as i64,
+                call.cost_usd
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn calls_for_round(&self, round_id: i64) -> Result<Vec<CallRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("SELECT {CALL_COLUMNS} FROM call WHERE round_id = ?1 ORDER BY id"))?;
+        let rows = stmt.query_map([round_id], call_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The per-turn checks of one turn (not tied to a round), one per seat, latest attempt each.
+    pub fn quick_calls_for_turn(&self, thread_id: &str, turn_number: u32) -> Result<Vec<CallRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CALL_COLUMNS} FROM call WHERE thread_id = ?1 AND turn_number = ?2 AND kind = 'quick'
+               AND id IN (SELECT MAX(id) FROM call WHERE thread_id = ?1 AND turn_number = ?2 AND kind = 'quick' GROUP BY seat)
+             ORDER BY seat"
+        ))?;
+        let rows = stmt.query_map(params![thread_id, turn_number], call_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---- usage -----------------------------------------------------------------------------
+
+    /// Estimated spend of all calls made at or after `since_ms`.
+    pub fn spend_since(&self, since_ms: i64) -> Result<f64> {
+        Ok(self.conn().query_row("SELECT COALESCE(SUM(cost_usd), 0) FROM call WHERE created_ms >= ?1", [since_ms], |r| r.get(0))?)
+    }
+
+    pub fn spend_thread(&self, thread_id: &str) -> Result<f64> {
+        Ok(self.conn().query_row("SELECT COALESCE(SUM(cost_usd), 0) FROM call WHERE thread_id = ?1", [thread_id], |r| r.get(0))?)
+    }
+
+    pub fn usage_by_seat(&self, thread_id: &str) -> Result<Vec<SeatUsage>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT seat, COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(cost_usd), 0), COUNT(*) FROM call WHERE thread_id = ?1 GROUP BY seat ORDER BY seat",
+        )?;
+        let rows = stmt.query_map([thread_id], |r| {
+            Ok(SeatUsage { seat: r.get::<_, i64>(0)? as Seat, tokens: r.get::<_, i64>(1)? as u64, cost_usd: r.get(2)?, calls: r.get::<_, i64>(3)? as u64 })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---- advice ----------------------------------------------------------------------------
+
+    pub fn add_advice(&self, a: &NewAdvice<'_>) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO advice (thread_id, kind, turn_number, goal_version, round_id, text, done_when, basis, seats, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![a.thread_id, a.kind, a.turn_number, a.goal_version, a.round_id, a.text, a.done_when, a.basis, seats_str(a.seats), a.created_ms],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [a.thread_id])?;
+        Ok(id)
+    }
+
+    pub fn advice(&self, id: i64) -> Result<Option<AdviceRow>> {
+        Ok(self.conn().query_row(&format!("SELECT {ADVICE_COLUMNS} FROM advice WHERE id = ?1"), [id], advice_from_row).optional()?)
+    }
+
+    /// Advice of a thread that has not been superseded, oldest first.
+    pub fn live_advice(&self, thread_id: &str) -> Result<Vec<AdviceRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("SELECT {ADVICE_COLUMNS} FROM advice WHERE thread_id = ?1 AND state != 'superseded' ORDER BY id"))?;
+        let rows = stmt.query_map([thread_id], advice_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_advice_state(&self, id: i64, state: &str, now_ms: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("UPDATE advice SET state = ?2, delivered_ms = ?3 WHERE id = ?1", params![id, state, now_ms])?;
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM advice WHERE id = ?1)", [id])?;
+        Ok(())
+    }
+
+    /// Retire undelivered advice of the given kinds, typically because a newer check replaced it.
+    pub fn supersede_advice(&self, thread_id: &str, kinds: &[&str]) -> Result<usize> {
+        let kind_list = kinds.iter().map(|k| format!("'{}'", k.replace('\'', ""))).collect::<Vec<_>>().join(",");
+        let sql = format!("UPDATE advice SET state = 'superseded' WHERE thread_id = ?1 AND state = 'new' AND kind IN ({kind_list})");
+        Ok(self.conn().execute(&sql, [thread_id])?)
+    }
+
+    // ---- decisions -------------------------------------------------------------------------
+
+    pub fn add_decision(&self, d: &NewDecision<'_>) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO decision (thread_id, round_id, turn_number, goal_version, kind, question, options_json, recommended, why, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                d.thread_id,
+                d.round_id,
+                d.turn_number,
+                d.goal_version,
+                d.kind,
+                d.question,
+                serde_json::to_string(d.options)?,
+                d.recommended.map(|n| n as i64),
+                d.why,
+                d.created_ms
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [d.thread_id])?;
+        Ok(id)
+    }
+
+    pub fn decision(&self, id: i64) -> Result<Option<DecisionRow>> {
+        Ok(self.conn().query_row(&format!("SELECT {DECISION_COLUMNS} FROM decision WHERE id = ?1"), [id], decision_from_row).optional()?)
+    }
+
+    /// Decisions of a thread that are still relevant, oldest first.
+    pub fn live_decisions(&self, thread_id: &str) -> Result<Vec<DecisionRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!("SELECT {DECISION_COLUMNS} FROM decision WHERE thread_id = ?1 AND status != 'superseded' ORDER BY id"))?;
+        let rows = stmt.query_map([thread_id], decision_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_decision(&self, id: i64, status: &str, chosen: Option<usize>, now_ms: i64) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("UPDATE decision SET status = ?2, chosen = ?3, decided_ms = ?4 WHERE id = ?1", params![id, status, chosen.map(|n| n as i64), now_ms])?;
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM decision WHERE id = ?1)", [id])?;
+        Ok(())
+    }
+
+    pub fn set_decision_follow(&self, id: i64, follow: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("UPDATE decision SET follow = ?2 WHERE id = ?1", params![id, follow])?;
+        conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM decision WHERE id = ?1)", [id])?;
+        Ok(())
+    }
+
+    /// Retire decisions nobody answered, typically because the goal changed.
+    pub fn supersede_pending_decisions(&self, thread_id: &str) -> Result<usize> {
+        Ok(self.conn().execute("UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND status = 'pending'", [thread_id])?)
+    }
+
+    // ---- notices ---------------------------------------------------------------------------
+
+    /// Queue a line for the chat. Returns false when a notice with this key was queued before:
+    /// the same thing is mentioned once.
+    pub fn add_notice(&self, thread_id: &str, key: &str, notice: &Notice, now_ms: i64) -> Result<bool> {
+        let inserted = self.conn().execute(
+            "INSERT INTO notice (thread_id, key, text, short, created_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (thread_id, key) DO NOTHING",
+            params![thread_id, key, notice.text, notice.short, now_ms],
+        )?;
+        Ok(inserted == 1)
+    }
+
+    /// Whether a notice with this key was ever queued for the thread.
+    pub fn has_notice(&self, thread_id: &str, key: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM notice WHERE thread_id = ?1 AND key = ?2)", params![thread_id, key], |r| r.get::<_, i64>(0))? != 0)
+    }
+
+    /// The queued lines that have not been shown, oldest first; they are marked as shown.
+    pub fn take_notices(&self, thread_id: &str, now_ms: i64) -> Result<Vec<Notice>> {
+        let conn = self.conn();
+        let notices = {
+            let mut stmt = conn.prepare("SELECT text, short FROM notice WHERE thread_id = ?1 AND shown_ms IS NULL ORDER BY id")?;
+            let rows = stmt.query_map([thread_id], |r| Ok(Notice { text: r.get(0)?, short: r.get(1)? }))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !notices.is_empty() {
+            conn.execute("UPDATE notice SET shown_ms = ?2 WHERE thread_id = ?1 AND shown_ms IS NULL", params![thread_id, now_ms])?;
+        }
+        Ok(notices)
+    }
+
+    // ---- jobs ------------------------------------------------------------------------------
+
+    pub fn add_job(&self, thread_id: &str, kind: &str, payload: &Value, now_ms: i64) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO job (thread_id, kind, payload, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![thread_id, kind, payload.to_string(), now_ms],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Take the oldest queued job of a thread and mark it running.
+    pub fn take_job(&self, thread_id: &str, now_ms: i64) -> Result<Option<JobRow>> {
+        let conn = self.conn();
+        let job = conn
+            .query_row("SELECT id, thread_id, kind, payload, status, created_ms FROM job WHERE thread_id = ?1 AND status = 'queued' ORDER BY id LIMIT 1", [thread_id], |r| {
+                Ok(JobRow {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    payload: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+                    status: r.get(4)?,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .optional()?;
+        if let Some(job) = &job {
+            conn.execute("UPDATE job SET status = 'running', updated_ms = ?2 WHERE id = ?1", params![job.id, now_ms])?;
+        }
+        Ok(job)
+    }
+
+    pub fn finish_job(&self, id: i64, ok: bool, now_ms: i64) -> Result<()> {
+        self.conn().execute("UPDATE job SET status = ?2, updated_ms = ?3 WHERE id = ?1", params![id, if ok { s::JOB_DONE } else { s::JOB_FAILED }, now_ms])?;
+        Ok(())
+    }
+
+    /// Jobs that were running when the worker stopped go back to the queue. Returns their threads.
+    pub fn requeue_running_jobs(&self, now_ms: i64) -> Result<Vec<String>> {
+        let conn = self.conn();
+        conn.execute("UPDATE job SET status = 'queued', updated_ms = ?1 WHERE status = 'running'", [now_ms])?;
+        let mut stmt = conn.prepare("SELECT DISTINCT thread_id FROM job WHERE status = 'queued'")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn has_queued_jobs(&self, thread_id: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM job WHERE thread_id = ?1 AND kind = ?2 AND status IN ('queued', 'running'))",
+            params![thread_id, kind],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
+    }
+
+    // ---- clearing --------------------------------------------------------------------------
+
+    /// Delete everything derived for one thread. The thread row stays (so events keep being
+    /// attributed) but loses its task state; supervision continues from the next turn.
+    pub fn clear_thread(&self, thread_id: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [thread_id])?;
+        }
+        tx.execute(
+            "UPDATE thread SET state_json = '{}', extra_json = '{}', last_review_turn = 0, relay_notified = 0, version = version + 1,
+                    send_from_turn = CASE WHEN send_from_turn IS NULL THEN NULL ELSE turns_seen + 1 END
+             WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete all review records, task states and decisions. Settings stay.
+    pub fn clear_all(&self) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job", "thread"] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete records of threads that had no event since `cutoff_ms`. Returns how many threads.
+    pub fn purge_idle_threads(&self, cutoff_ms: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE thread_id IN (SELECT thread_id FROM thread WHERE last_event_ms < ?1)"), [cutoff_ms])?;
+        }
+        let removed = tx.execute("DELETE FROM thread WHERE last_event_ms < ?1", [cutoff_ms])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Size of the database file in bytes, for `doctor`.
+    pub fn size_bytes(&self) -> Result<u64> {
+        let conn = self.conn();
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        Ok((pages * page_size) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collab_core::state::{GoalChange, Role, StateUpdate};
+    use serde_json::json;
+
+    fn seed(id: &str, now: i64) -> ThreadSeed<'_> {
+        ThreadSeed { thread_id: id, session_id: Some("sess"), cwd: Some("/work"), codex_home: None, now_ms: now }
+    }
+
+    #[test]
+    fn opening_twice_keeps_data_and_schema_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sub").join("collaborator.db");
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
+            store.touch_thread(&seed("t1", 10)).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.thread_count().unwrap(), 1);
+        assert!(store.size_bytes().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_version_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.db");
+        drop(Store::open(&path).unwrap());
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 999).unwrap();
+        assert!(matches!(Store::open(&path), Err(crate::StoreError::TooNew { found: 999, .. })));
+    }
+
+    #[test]
+    fn settings_default_then_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.settings().unwrap(), Settings::default());
+        let mut s = Settings::default();
+        s.auto_gate = true;
+        s.daily_budget_usd = Some(2.0);
+        store.save_settings(&s).unwrap();
+        assert_eq!(store.settings().unwrap(), s);
+        assert_eq!(store.get_value::<String>("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn touching_a_thread_creates_once_and_keeps_known_facts() {
+        let store = Store::open_in_memory().unwrap();
+        let (row, created) = store.touch_thread(&seed("t1", 100)).unwrap();
+        assert!(created);
+        assert_eq!((row.first_seen_ms, row.last_event_ms, row.version), (100, 100, 0));
+        assert_eq!(row.send_from_turn, None);
+        let (row, created) = store.touch_thread(&ThreadSeed { thread_id: "t1", now_ms: 250, ..Default::default() }).unwrap();
+        assert!(!created);
+        assert_eq!((row.first_seen_ms, row.last_event_ms), (100, 250));
+        assert_eq!(row.cwd.as_deref(), Some("/work"), "a later event without cwd does not erase it");
+        // An event that arrives late does not move the clock backwards.
+        let (row, _) = store.touch_thread(&seed("t1", 50)).unwrap();
+        assert_eq!(row.last_event_ms, 250);
+    }
+
+    #[test]
+    fn state_and_extra_round_trip_and_bump_the_version() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        let mut state = TaskState::default();
+        state.apply(&StateUpdate { goal_change: GoalChange::None, goal_text: "目标".into(), ..Default::default() }, 1, Role::Primary);
+        store.save_state("t1", &state).unwrap();
+        let extra = ThreadExtra { gate_blocks_ms: vec![5], goal_changed_turn: Some(3), ..Default::default() };
+        store.save_extra("t1", &extra).unwrap();
+        store.set_send_from_turn("t1", Some(4)).unwrap();
+        let row = store.thread("t1").unwrap().unwrap();
+        assert_eq!(row.state, state);
+        assert_eq!(row.extra, extra);
+        assert_eq!(row.send_from_turn, Some(4));
+        assert_eq!(row.version, 3);
+        assert_eq!(store.thread_version("t1").unwrap(), 3);
+        assert_eq!(store.thread_version("nope").unwrap(), -1);
+    }
+
+    #[test]
+    fn turns_keep_their_check_when_seen_again() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        store.upsert_turn("t1", "a", 1, TurnStatus::InProgress, Some(10), None).unwrap();
+        store.set_turn_check("t1", "a", s::CHECK_DONE, None, Some("fp"), Some(&json!({ "verdict": "on_track" })), 1, 20).unwrap();
+        store.upsert_turn("t1", "a", 1, TurnStatus::Completed, None, Some(30)).unwrap();
+        let t = store.turn("t1", "a").unwrap().unwrap();
+        assert_eq!(t.status, TurnStatus::Completed);
+        assert_eq!((t.started_ms, t.completed_ms), (Some(10), Some(30)));
+        assert_eq!(t.check_status, s::CHECK_DONE);
+        assert_eq!(t.fingerprint.as_deref(), Some("fp"));
+        assert_eq!(t.merged.unwrap()["verdict"], "on_track");
+        store.upsert_turn("t1", "b", 2, TurnStatus::Completed, None, None).unwrap();
+        assert_eq!(store.turns("t1").unwrap().iter().map(|t| t.number).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(store.last_checked_turn("t1").unwrap().unwrap().turn_id, "a");
+    }
+
+    #[test]
+    fn calls_feed_usage_and_quick_lookup_returns_the_latest_per_seat() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        let call = |seat, ok, cost, at| NewCall {
+            thread_id: "t1",
+            kind: "quick",
+            seat,
+            model: "m",
+            turn_number: 3,
+            goal_version: 1,
+            ok,
+            created_ms: at,
+            input_tokens: 100,
+            output_tokens: 20,
+            cost_usd: cost,
+            ..Default::default()
+        };
+        store.add_call(&call(1, false, 0.0, 10)).unwrap();
+        store.add_call(&call(1, true, 0.01, 20)).unwrap();
+        store.add_call(&call(2, true, 0.02, 30)).unwrap();
+        let quick = store.quick_calls_for_turn("t1", 3).unwrap();
+        assert_eq!(quick.iter().map(|c| (c.seat, c.ok)).collect::<Vec<_>>(), [(1, true), (2, true)]);
+        assert!((store.spend_thread("t1").unwrap() - 0.03).abs() < 1e-9);
+        assert!((store.spend_since(25).unwrap() - 0.02).abs() < 1e-9);
+        let usage = store.usage_by_seat("t1").unwrap();
+        assert_eq!((usage[0].seat, usage[0].tokens, usage[0].calls), (1, 240, 2));
+        assert_eq!(store.recent_threads(5).unwrap()[0].cost_usd, 0.03);
+    }
+
+    #[test]
+    fn rounds_page_backwards_and_unfinished_ones_fail_on_restart() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        let a = store.add_round("t1", s::ROUND_KIND_REVIEW, "plan", 2, 1, "", 10).unwrap();
+        let b = store.add_round("t1", s::ROUND_KIND_ASK, "manual", 3, 1, "风险在哪？", 20).unwrap();
+        let c = store.add_round("t1", s::ROUND_KIND_REVIEW, "completion", 4, 1, "", 30).unwrap();
+        store.finish_round(a, s::ROUND_DONE, "方向正常", &json!({ "x": 1 }), 15).unwrap();
+        let reviews = store.rounds("t1", &[s::ROUND_KIND_REVIEW], None, 10).unwrap();
+        assert_eq!(reviews.iter().map(|r| r.id).collect::<Vec<_>>(), [c, a]);
+        assert_eq!(store.rounds("t1", &[s::ROUND_KIND_REVIEW], Some(c), 10).unwrap()[0].id, a);
+        assert_eq!(store.round_count("t1", &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_ASK]).unwrap(), 3);
+        assert_eq!(store.round(b).unwrap().unwrap().question, "风险在哪？");
+        assert_eq!(store.fail_unfinished_rounds(99).unwrap(), 2);
+        assert_eq!(store.round(a).unwrap().unwrap().status, s::ROUND_DONE);
+        assert_eq!(store.round(c).unwrap().unwrap().status, s::ROUND_FAILED);
+    }
+
+    #[test]
+    fn advice_states_and_superseding() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        let new = |kind, text| NewAdvice { thread_id: "t1", kind, turn_number: 2, goal_version: 1, text, seats: &[2, 1, 2], created_ms: 5, ..Default::default() };
+        let a = store.add_advice(&new(s::ADVICE_NEXT_STEP, "先写测试")).unwrap();
+        let b = store.add_advice(&new(s::ADVICE_NEXT_STEP, "再跑一遍")).unwrap();
+        let c = store.add_advice(&new(s::ADVICE_REWORK, "补上重试的证据")).unwrap();
+        assert_eq!(store.advice(a).unwrap().unwrap().seats, [1, 2]);
+        store.set_advice_state(a, s::ADVICE_SENT, 9).unwrap();
+        assert_eq!(store.supersede_advice("t1", &[s::ADVICE_NEXT_STEP]).unwrap(), 1, "only undelivered advice is retired");
+        let live: Vec<i64> = store.live_advice("t1").unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(live, [a, c]);
+        assert_eq!(store.advice(b).unwrap().unwrap().state, s::ADVICE_SUPERSEDED);
+    }
+
+    #[test]
+    fn decisions_record_choice_and_follow_up() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        let options = vec![DecisionOption { label: "整批回滚".into(), cost: "整批重来".into() }, DecisionOption { label: "跳过并记录".into(), cost: "数据不完整".into() }];
+        let id = store
+            .add_decision(&NewDecision {
+                thread_id: "t1",
+                turn_number: 7,
+                goal_version: 1,
+                kind: s::DECISION_CHOICE,
+                question: "失败的行怎么处理？",
+                options: &options,
+                recommended: Some(0),
+                why: "不能丢数据",
+                created_ms: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let d = store.decision(id).unwrap().unwrap();
+        assert_eq!((d.status.as_str(), d.options.len(), d.recommended, d.chosen), (s::DECISION_PENDING, 2, Some(0), None));
+        store.set_decision(id, s::DECISION_SENT, Some(0), 8).unwrap();
+        store.set_decision_follow(id, s::FOLLOW_FOLLOWED).unwrap();
+        let d = store.decision(id).unwrap().unwrap();
+        assert_eq!((d.status.as_str(), d.chosen, d.follow.as_str(), d.decided_ms), (s::DECISION_SENT, Some(0), s::FOLLOW_FOLLOWED, Some(8)));
+        assert_eq!(store.supersede_pending_decisions("t1").unwrap(), 0);
+        assert_eq!(store.live_decisions("t1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_notice_key_is_shown_once() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.add_notice("t1", "direction:3", &Notice::new("方向可能偏离", "偏离"), 1).unwrap());
+        assert!(!store.add_notice("t1", "direction:3", &Notice::new("方向可能偏离（重复）", "偏离"), 2).unwrap());
+        assert!(store.add_notice("t1", "decide:5", &Notice::new("有 1 件事需要你决定", "待决"), 3).unwrap());
+        assert!(store.has_notice("t1", "decide:5").unwrap() && !store.has_notice("t1", "decide:6").unwrap());
+        let taken = store.take_notices("t1", 4).unwrap();
+        assert_eq!(taken.iter().map(|n| (n.text.as_str(), n.short.as_str())).collect::<Vec<_>>(), [("方向可能偏离", "偏离"), ("有 1 件事需要你决定", "待决")]);
+        assert!(store.take_notices("t1", 5).unwrap().is_empty());
+        assert!(!store.add_notice("t1", "direction:3", &Notice::new("x", "y"), 6).unwrap(), "a shown notice is not queued again");
+        assert!(store.has_notice("t1", "direction:3").unwrap());
+    }
+
+    #[test]
+    fn jobs_are_taken_in_order_and_requeued_after_a_restart() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.add_job("t1", "review", &json!({ "trigger": "manual" }), 1).unwrap();
+        let b = store.add_job("t1", "ask", &json!({ "question": "q" }), 2).unwrap();
+        assert!(store.has_queued_jobs("t1", "ask").unwrap());
+        let first = store.take_job("t1", 3).unwrap().unwrap();
+        assert_eq!((first.id, first.payload["trigger"].as_str()), (a, Some("manual")));
+        assert_eq!(store.requeue_running_jobs(4).unwrap(), ["t1"]);
+        assert_eq!(store.take_job("t1", 5).unwrap().unwrap().id, a);
+        store.finish_job(a, true, 6).unwrap();
+        assert_eq!(store.take_job("t1", 7).unwrap().unwrap().id, b);
+        store.finish_job(b, false, 8).unwrap();
+        assert_eq!(store.take_job("t1", 9).unwrap(), None);
+        assert!(!store.has_queued_jobs("t1", "ask").unwrap());
+    }
+
+    #[test]
+    fn clearing_one_thread_leaves_others_and_moves_the_send_boundary() {
+        let store = Store::open_in_memory().unwrap();
+        for id in ["t1", "t2"] {
+            store.touch_thread(&seed(id, 1)).unwrap();
+            store.add_event(id, "Stop", Some("a"), 2, "mcp_tool", &json!({})).unwrap();
+            store.upsert_turn(id, "a", 1, TurnStatus::Completed, None, None).unwrap();
+            store.add_round(id, s::ROUND_KIND_REVIEW, "plan", 1, 1, "", 3).unwrap();
+        }
+        store.set_send_from_turn("t1", Some(1)).unwrap();
+        store.set_thread_meta("t1", &ThreadMeta { turns_seen: 6, ..Default::default() }).unwrap();
+        store.clear_thread("t1").unwrap();
+        assert_eq!(store.event_count("t1").unwrap(), 0);
+        assert!(store.turns("t1").unwrap().is_empty());
+        let row = store.thread("t1").unwrap().unwrap();
+        assert_eq!(row.send_from_turn, Some(7), "cleared turns are not sent again");
+        assert_eq!(store.event_count("t2").unwrap(), 1);
+        assert_eq!(store.rounds("t2", &[s::ROUND_KIND_REVIEW], None, 5).unwrap().len(), 1);
+        store.clear_all().unwrap();
+        assert_eq!(store.thread_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn idle_threads_are_purged_by_age() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("old", 100)).unwrap();
+        store.touch_thread(&seed("new", 900)).unwrap();
+        store.add_event("old", "Stop", None, 100, "mcp_tool", &json!({})).unwrap();
+        assert_eq!(store.purge_idle_threads(500).unwrap(), 1);
+        assert!(store.thread("old").unwrap().is_none());
+        assert_eq!(store.event_count("old").unwrap(), 0);
+        assert!(store.thread("new").unwrap().is_some());
+        assert_eq!(store.threads_active_since(0).unwrap(), ["new"]);
+        assert_eq!(store.last_event_ms().unwrap(), None);
+    }
+
+    #[test]
+    fn sub_agent_threads_are_not_listed() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("main", 5)).unwrap();
+        store.touch_thread(&seed("child", 9)).unwrap();
+        store.set_thread_meta("child", &ThreadMeta { origin: ThreadOrigin::SubAgent, parent_thread_id: Some("main"), ..Default::default() }).unwrap();
+        store.set_thread_meta("main", &ThreadMeta { origin: ThreadOrigin::Interactive, title: Some("导入订单"), ..Default::default() }).unwrap();
+        let recent = store.recent_threads(10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].title.as_deref(), Some("导入订单"));
+    }
+}

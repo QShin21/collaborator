@@ -1,0 +1,21 @@
+[package]
+name = "collab-ipc"
+description = "The local protocol between the MCP server, the hook entry point, the key window and the background worker."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+collab-core.workspace = true
+collab-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

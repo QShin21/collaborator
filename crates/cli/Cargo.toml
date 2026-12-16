@@ -1,0 +1,36 @@
+[package]
+name = "collab-cli"
+description = "The two Collaborator executables: collaborator (console) and collaboratorw (no console window)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "collaborator"
+path = "src/bin/collaborator.rs"
+
+[[bin]]
+name = "collaboratorw"
+path = "src/bin/collaboratorw.rs"
+
+[dependencies]
+collab-core.workspace = true
+collab-ipc.workspace = true
+collab-storage.workspace = true
+collab-codex.workspace = true
+collab-providers.workspace = true
+collab-supervision.workspace = true
+collab-worker.workspace = true
+collab-mcp.workspace = true
+collab-platform.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+[dev-dependencies]
+tempfile.workspace = true

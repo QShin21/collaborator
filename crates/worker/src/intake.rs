@@ -1,0 +1,235 @@
+//! Taking in hook events.
+//!
+//! An event is written down first and answered at once. Everything slow (reading the history,
+//! asking the reviewers) happens afterwards, driven by what was written down, so a lost or
+//! repeated event never changes the outcome.
+
+use crate::app::{App, db};
+use collab_core::event::{HookEnvelope, HookEvent, HookOutput};
+use collab_core::text::truncate_chars;
+use collab_ipc::RpcError;
+use collab_storage::{Notice, ThreadRow, ThreadSeed};
+use serde_json::{Value, json};
+
+/// The longest piece of hook text kept with an event. The full text stays in the host's history.
+const MAX_EVENT_TEXT: usize = 32_000;
+
+/// The `hook` method of the local protocol.
+pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
+    let envelope: HookEnvelope = serde_json::from_value(params.get("envelope").cloned().unwrap_or(Value::Null))
+        .map_err(|e| RpcError::bad_params(format!("事件格式不对：{e}")))?;
+    if let Some(host) = params.get("host") {
+        app.note_host(host);
+    }
+    let thread = record(app, &envelope)?;
+    let output = answer(app, &envelope, &thread)?;
+    app.touch();
+    Ok(json!({ "output": output }))
+}
+
+/// Take in an event that was queued while no worker was running. It is written down like any
+/// other; nothing is answered, because the host stopped waiting for an answer long ago.
+pub fn replay(app: &App, envelope: &HookEnvelope, host: &Value) -> Result<(), RpcError> {
+    app.note_host(host);
+    record(app, envelope)?;
+    app.touch();
+    Ok(())
+}
+
+/// Write an event down and bring the thread's row up to date.
+pub fn record(app: &App, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError> {
+    // An event from the queue can arrive after newer ones. It is kept, but it does not get to
+    // turn back the thread's picture of what is running now.
+    let known_until = app.store.thread(&envelope.thread_id).map_err(db)?.map(|t| t.last_event_ms);
+    let late = known_until.is_some_and(|latest| envelope.received_at_ms < latest);
+    let cwd = match &envelope.event {
+        HookEvent::SessionStart { cwd, .. } => cwd.as_deref(),
+        _ => None,
+    };
+    let host = app.host();
+    let seed = ThreadSeed {
+        thread_id: &envelope.thread_id,
+        session_id: envelope.session_id.as_deref(),
+        cwd,
+        codex_home: host.codex_home.as_deref(),
+        now_ms: envelope.received_at_ms,
+    };
+    let (mut thread, created) = app.store.touch_thread(&seed).map_err(db)?;
+    let delivery = serde_json::to_value(envelope.delivery).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    app.store
+        .add_event(&envelope.thread_id, envelope.event.name(), envelope.event.turn_id(), envelope.received_at_ms, &delivery, &detail(&envelope.event))
+        .map_err(db)?;
+
+    let mut extra = thread.extra.clone();
+    match &envelope.event {
+        HookEvent::SessionStart { transcript_path, model, .. } => {
+            if transcript_path.is_some() {
+                extra.transcript_path = transcript_path.clone();
+            }
+            if model.is_some() {
+                extra.model = model.clone();
+            }
+        }
+        HookEvent::UserPromptSubmit { turn_id, .. } if !late => {
+            extra.active_turn = Some(turn_id.clone()).filter(|t| !t.is_empty());
+            extra.active_since_ms = Some(envelope.received_at_ms);
+            extra.now_doing = None;
+        }
+        HookEvent::Stop { .. } | HookEvent::Interrupt { .. } if !late => {
+            extra.active_turn = None;
+            extra.active_since_ms = None;
+            extra.now_doing = None;
+        }
+        _ => {}
+    }
+    if extra != thread.extra {
+        app.store.save_extra(&envelope.thread_id, &extra).map_err(db)?;
+        thread.extra = extra;
+    }
+    if created {
+        collab_platform::info!("new thread registered ({})", envelope.event.name());
+    }
+    Ok(thread)
+}
+
+fn detail(event: &HookEvent) -> Value {
+    match event {
+        HookEvent::SessionStart { source, cwd, model, transcript_path } => {
+            json!({ "source": source, "cwd": cwd, "model": model, "transcript_path": transcript_path })
+        }
+        HookEvent::UserPromptSubmit { prompt, .. } => json!({ "prompt": truncate_chars(prompt, MAX_EVENT_TEXT), "chars": prompt.chars().count() }),
+        HookEvent::Stop { last_assistant_message, stop_hook_active, .. } => json!({
+            "last_assistant_message": last_assistant_message.as_deref().map(|m| truncate_chars(m, MAX_EVENT_TEXT)),
+            "stop_hook_active": stop_hook_active,
+        }),
+        HookEvent::Interrupt { .. } => json!({}),
+        HookEvent::PostCompact { trigger, .. } => json!({ "trigger": trigger }),
+    }
+}
+
+/// What the host is told in return. Lines for the chat are only given on the two events where
+/// the user is looking at the conversation: sending a message and the end of a turn.
+fn answer(app: &App, envelope: &HookEnvelope, _thread: &ThreadRow) -> Result<HookOutput, RpcError> {
+    let mut output = HookOutput::default();
+    if matches!(envelope.event, HookEvent::UserPromptSubmit { .. } | HookEvent::Stop { .. }) {
+        let notices = app.store.take_notices(&envelope.thread_id, envelope.received_at_ms).map_err(db)?;
+        output.system_message = merge_notices(&notices);
+    }
+    Ok(output)
+}
+
+/// One thing to mention is shown as written. Several at the same moment become one line built
+/// from their short forms: `Collaborator：方向可能偏离；有 1 件事需要你决定。详情见 Collaborator 面板。`
+pub fn merge_notices(notices: &[Notice]) -> Option<String> {
+    match notices {
+        [] => None,
+        [one] => Some(one.text.clone()),
+        many => {
+            let parts: Vec<&str> = many.iter().map(|n| n.short.trim()).filter(|p| !p.is_empty()).collect();
+            Some(format!("Collaborator：{}。详情见 Collaborator 面板。", parts.join("；")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collab_core::event::Delivery;
+    use collab_platform::Paths;
+    use collab_storage::Store;
+
+    fn app() -> (App, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _rx) = App::new(Paths::at(tmp.path()), Store::open_in_memory().unwrap()).unwrap();
+        (app, tmp)
+    }
+
+    fn params(thread: &str, at: i64, event: HookEvent) -> Value {
+        let envelope = HookEnvelope { thread_id: thread.into(), session_id: Some(thread.into()), received_at_ms: at, delivery: Delivery::McpTool, event };
+        json!({ "envelope": envelope, "host": { "codex_path": "/opt/codex", "codex_home": "/home/u/.codex", "client_version": "0.178.0" } })
+    }
+
+    #[test]
+    fn events_register_the_thread_and_follow_the_running_turn() {
+        let (app, _tmp) = app();
+        let start = HookEvent::SessionStart { source: "startup".into(), cwd: Some("/work/app".into()), model: Some("gpt-x".into()), transcript_path: Some("/h/s.jsonl".into()) };
+        assert_eq!(hook(&app, &params("th-1", 100, start)).unwrap(), json!({ "output": {} }));
+        hook(&app, &params("th-1", 200, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "把导入改成断点续传".into() })).unwrap();
+        let thread = app.store.thread("th-1").unwrap().unwrap();
+        assert_eq!(thread.cwd.as_deref(), Some("/work/app"));
+        assert_eq!(thread.codex_home.as_deref(), Some("/home/u/.codex"));
+        assert_eq!(thread.extra.transcript_path.as_deref(), Some("/h/s.jsonl"));
+        assert_eq!((thread.extra.active_turn.as_deref(), thread.extra.active_since_ms), (Some("turn-1"), Some(200)));
+        assert_eq!(thread.send_from_turn, None, "nothing may be sent for a thread until consent decides");
+        hook(&app, &params("th-1", 300, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false })).unwrap();
+        let thread = app.store.thread("th-1").unwrap().unwrap();
+        assert_eq!(thread.extra.active_turn, None);
+        let events = app.store.events("th-1", 10).unwrap();
+        assert_eq!(events.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["SessionStart", "UserPromptSubmit", "Stop"]);
+        assert_eq!(events[1].detail["prompt"], "把导入改成断点续传");
+        assert_eq!(events[1].turn_id.as_deref(), Some("turn-1"));
+        assert_eq!(events[2].delivery, "mcp_tool");
+        assert_eq!(app.host().codex_path.as_deref(), Some("/opt/codex"));
+    }
+
+    #[test]
+    fn a_late_event_from_the_queue_is_kept_without_turning_the_thread_back() {
+        let (app, _tmp) = app();
+        let notice = Notice::new("Collaborator：有 1 件事需要你决定。详情见 Collaborator 面板。", "有 1 件事需要你决定");
+        app.store.add_notice("th-1", "decision:1", &notice, 1).unwrap();
+        // The second turn's events arrived directly; the first turn's were still in the queue.
+        hook(&app, &params("th-1", 500, HookEvent::Interrupt { turn_id: "turn-2".into() })).unwrap();
+        hook(&app, &params("th-1", 600, HookEvent::UserPromptSubmit { turn_id: "turn-3".into(), prompt: "接着做".into() })).unwrap();
+        let shown = app.store.has_notice("th-1", "decision:1").unwrap();
+        let queued = |at, event| HookEnvelope { thread_id: "th-1".into(), session_id: None, received_at_ms: at, delivery: Delivery::Queue, event };
+        replay(&app, &queued(100, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "第一轮".into() }), &json!({})).unwrap();
+        replay(&app, &queued(200, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: None, stop_hook_active: false }), &json!({})).unwrap();
+        let thread = app.store.thread("th-1").unwrap().unwrap();
+        assert_eq!(thread.extra.active_turn.as_deref(), Some("turn-3"), "the running turn is still the newest one");
+        assert_eq!(thread.last_event_ms, 600);
+        assert_eq!(app.store.event_count("th-1").unwrap(), 4);
+        assert_eq!(app.store.has_notice("th-1", "decision:1").unwrap(), shown, "a replayed event shows nothing and uses nothing up");
+        assert_eq!(app.host().codex_path.as_deref(), Some("/opt/codex"), "an empty host record does not erase what is known");
+    }
+
+    #[test]
+    fn two_threads_never_share_rows() {
+        let (app, _tmp) = app();
+        hook(&app, &params("th-a", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "甲".into() })).unwrap();
+        hook(&app, &params("th-b", 2, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "乙".into() })).unwrap();
+        hook(&app, &params("th-a", 3, HookEvent::Stop { turn_id: "t1".into(), last_assistant_message: None, stop_hook_active: false })).unwrap();
+        assert_eq!(app.store.event_count("th-a").unwrap(), 2);
+        assert_eq!(app.store.event_count("th-b").unwrap(), 1);
+        assert_eq!(app.store.events("th-b", 5).unwrap()[0].detail["prompt"], "乙");
+        assert!(app.store.thread("th-b").unwrap().unwrap().extra.active_turn.is_some());
+    }
+
+    #[test]
+    fn queued_lines_are_shown_once_and_only_when_the_user_is_looking() {
+        let (app, _tmp) = app();
+        let notice = Notice::new("Collaborator：Claude 认为方向可能偏离：优化查询不在目标里。详情见 Collaborator 面板。", "方向可能偏离");
+        app.store.add_notice("th-1", "direction:3", &notice, 1).unwrap();
+        let quiet = hook(&app, &params("th-1", 2, HookEvent::Interrupt { turn_id: "t".into() })).unwrap();
+        assert_eq!(quiet, json!({ "output": {} }));
+        let shown = hook(&app, &params("th-1", 3, HookEvent::Stop { turn_id: "t".into(), last_assistant_message: None, stop_hook_active: false })).unwrap();
+        assert!(shown["output"]["system_message"].as_str().unwrap().contains("方向可能偏离"));
+        let again = hook(&app, &params("th-1", 4, HookEvent::UserPromptSubmit { turn_id: "t2".into(), prompt: "继续".into() })).unwrap();
+        assert_eq!(again, json!({ "output": {} }));
+    }
+
+    #[test]
+    fn several_lines_become_one() {
+        assert_eq!(merge_notices(&[]), None);
+        let direction = Notice::new("Collaborator：Claude 和 Gemini 都认为方向可能偏离：优化查询不在目标里。详情见 Collaborator 面板。", "方向可能偏离");
+        let decide = Notice::new("Collaborator：评审有结论了，有 1 件事需要你决定。详情见 Collaborator 面板。", "有 1 件事需要你决定");
+        assert_eq!(merge_notices(std::slice::from_ref(&decide)).unwrap(), decide.text);
+        assert_eq!(merge_notices(&[direction, decide]).unwrap(), "Collaborator：方向可能偏离；有 1 件事需要你决定。详情见 Collaborator 面板。");
+    }
+
+    #[test]
+    fn a_malformed_event_is_refused() {
+        let (app, _tmp) = app();
+        let err = hook(&app, &json!({ "envelope": { "thread_id": "x" } })).unwrap_err();
+        assert_eq!(err.code, "bad_params");
+    }
+}
