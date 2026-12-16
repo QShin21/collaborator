@@ -16,8 +16,8 @@ use collab_storage::{Store, s};
 use collab_supervision::model::testing::Scripted;
 use collab_supervision::model::{Ask, Failure, Kind, Models};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 
 const RELAY_FRAME: &str = "以下是独立评审模型对这条对话的意见，供你参考。";
@@ -1313,6 +1313,44 @@ impl Samples {
     }
 }
 
+/// Takes the panel's snapshot from inside a model call. Some of what the panel shows lasts only
+/// while a model is being asked ("正在检查第 2 轮…"); this is how those moments get a sample.
+#[derive(Clone, Default)]
+struct Camera {
+    app: Arc<OnceLock<Arc<App>>>,
+    shots: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Camera {
+    fn watch(&self, bench: &Bench) {
+        assert!(self.app.set(bench.app.clone()).is_ok(), "one camera watches one bench");
+    }
+
+    /// The newest shot of a name is the one that is kept.
+    fn shoot(&self, name: &str, thread: &str) {
+        let Some(app) = self.app.get() else { return };
+        let shot = snapshot::build(app, thread).unwrap();
+        let mut shots = lock(&self.shots);
+        shots.retain(|(known, _)| known != name);
+        shots.push((name.to_string(), shot));
+    }
+
+    /// A scripted answer that takes a shot before it is given.
+    fn then(&self, name: &'static str, answer: Value) -> impl Fn(&Ask) -> Result<Value, Failure> + Send + Sync + 'static {
+        let camera = self.clone();
+        move |_| {
+            camera.shoot(name, "th-1");
+            Ok(answer.clone())
+        }
+    }
+
+    fn develop(&self, samples: &mut Samples) {
+        for (name, shot) in lock(&self.shots).drain(..) {
+            samples.keep(&name, shot);
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     let mut samples = Samples(Vec::new());
@@ -1383,19 +1421,23 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
 
     // Independent plans, then the comparison with the assistant's own.
     let plan = |approach: &str| json!({ "approach": approach, "points": [{ "question": "进度记在哪里？", "choice": "数据库里的游标表", "why": "重启后还在", "alternatives": "内存" }], "steps": ["建游标表", "改导入循环"], "risks": ["并发导入"], "acceptance": ["中断后重跑行数不变"], "questions": [] });
+    let camera = Camera::default();
+    let comparing = camera.clone();
     let models = Scripted::new()
         .answer(1, Kind::Intake, and(new_task(), json!({ "worth_planning": true })))
-        .answer(1, Kind::Proposal, plan("用游标表记录每个文件导到哪一行"))
+        .script(1, Kind::Proposal, camera.then("panel.planning", plan("用游标表记录每个文件导到哪一行")))
         .answer(2, Kind::Proposal, plan("按文件哈希去重，再记录偏移量"))
         .answer(1, Kind::Quick, quick("plan_proposed", "on_track", "提了方案"))
         .answer(2, Kind::Quick, quick("plan_proposed", "on_track", "方案和目标一致"))
-        .script(1, Kind::Compare, |ask| {
+        .script(1, Kind::Compare, move |ask| {
+            comparing.shoot("panel.comparing", "th-1");
             Ok(json!({
                 "points": [{ "question": "进度记在哪里？", "gpt": "记在内存里", "point_ids": numbers(&ask.blocks[0].text, 'P'), "recommendation": "记在游标表里", "reason": "进程重启后内存里的进度就没了" }],
                 "decisions": [{ "question": "进度记在哪里？", "options": [{ "label": "游标表", "cost": "多一张表" }, { "label": "内存", "cost": "重启后丢失" }], "recommended": 0, "why": "要求中断后能续上" }]
             }))
         });
     let bench = Bench::new(settings(2), models);
+    camera.watch(&bench);
     let mut talk = Talk::new(&bench, "th-1");
     talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
     samples.keep("panel.plans-proposed", bench.snapshot("th-1"));
@@ -1403,6 +1445,7 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     let snap = bench.snapshot("th-1");
     samples.keep("panel.plans-compared", snap.clone());
     samples.panel("review-detail.compare", &bench, "review_detail", "th-1", json!({ "round_id": snap["reviews"]["items"][0]["id"] })).await;
+    camera.develop(&mut samples);
 
     // The gate holds the end of a turn and sends the assistant back.
     let unfinished = json!({ "blocking": ["测试 resume_twice 还在失败"] });
@@ -1460,21 +1503,46 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     samples.keep("panel.budget-thread", bench.snapshot("th-1"));
     samples.panel("convene.refused", &bench, "convene", "th-1", json!({})).await;
 
+    let mut capped = settings(1);
+    capped.daily_budget_usd = Some(0.02);
+    let bench = Bench::new(capped, Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "正常")));
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
+    talk.turn("继续", vec![said("改好了导入循环。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["banners"][0]["code"], "budget_daily", "{}", snap["banners"]);
+    samples.keep("panel.budget-daily", snap);
+
+    let models = Scripted::new().answer(1, Kind::Intake, and(new_task(), json!({ "worth_planning": true }))).fail(1, Kind::Proposal, "timeout").fail(
+        2,
+        Kind::Proposal,
+        "server",
+    );
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.says("给订单导入加断点续传，重复导入不能产生重复行").await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["plans"]["state"].as_str(), snap["plans"]["summary"].as_str()), (Some("failed"), Some("Claude：连接超时；Gemini：服务出错")));
+    samples.keep("panel.plans-failed", snap);
+
     // Asking the reviewers, and a review on request with one reviewer.
+    let camera = Camera::default();
     let models = Scripted::new()
         .answer(1, Kind::Intake, new_task())
         .answer(1, Kind::Quick, quick("continue", "on_track", "正常"))
         .answer(2, Kind::Quick, quick("continue", "on_track", "正常"))
-        .answer(1, Kind::Answer, json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] }))
+        .script(1, Kind::Answer, camera.then("panel.ask-busy", json!({ "answer": "游标表够用，前提是给文件名加唯一约束。", "caveats": ["没看到表结构"] })))
         .answer(2, Kind::Answer, json!({ "answer": "建议按文件哈希记录进度。", "caveats": [] }))
         .answer(1, Kind::AnswerSynthesis, json!({ "differences": ["一家按文件名，一家按哈希"], "agree": false, "answer": "两种都可行；按哈希更稳，按文件名更简单。", "caveats": ["没看到表结构"] }))
         .answer(1, Kind::Review, strict_review())
         .fail(2, Kind::Review, "rate_limited");
     let bench = Bench::new(settings(2), models);
+    camera.watch(&bench);
     let mut talk = Talk::new(&bench, "th-1");
     talk.turn("给订单导入加断点续传", vec![said("加了游标表。")]).await;
     samples.panel("ask.accepted", &bench, "ask", "th-1", json!({ "question": "游标表够不够用？" })).await;
     samples.keep("panel.ask-done", bench.snapshot("th-1"));
+    camera.develop(&mut samples);
     samples.panel("convene.started", &bench, "convene", "th-1", json!({ "focus": "重点看并发导入" })).await;
     samples.keep("panel.review-single", bench.snapshot("th-1"));
     bench.models.replace(1, Kind::Answer, Err(Failure::new("server", "500")));
@@ -1595,6 +1663,126 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     samples.keep("settings-update.refused", json!({ "ok": false, "error": { "code": refused.code, "message": refused.message } }));
     samples.keep("home.settings-shared-key", and(bench.call("home.settings_read", json!({ "args": {} })).await.unwrap(), json!({ "ok": true })));
 
+    // A task well under way: steps in every state, a criterion with a claim but no proof, two
+    // reviewers who do not agree, and a turn that is still running. The moments in which the
+    // worker itself is busy are taken from inside the model calls.
+    let camera = Camera::default();
+    let checks = Arc::new(AtomicU32::new(0));
+    let first_reviewer = {
+        let (camera, checks) = (camera.clone(), checks.clone());
+        move |ask: &Ask| {
+            let criteria: Vec<String> = ask.blocks.iter().flat_map(|block| numbers(&block.text, 'A')).collect();
+            let step = |title: &str, status: &str, evidence: &str| json!({ "id": "", "title": title, "status": status, "evidence": evidence });
+            Ok(match checks.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let steps = [
+                        step("建游标表", "evidenced", "迁移 0007 已执行"),
+                        step("改导入循环", "in_progress", ""),
+                        step("补中断后重跑的测试", "planned", ""),
+                        step("更新导入文档", "planned", ""),
+                    ];
+                    and(quick("continue", "on_track", "游标表建好了，在按目标推进"), json!({ "state": { "milestones": steps } }))
+                }
+                1 => {
+                    camera.shoot("panel.checking", "th-1");
+                    let claimed: Vec<Value> =
+                        criteria.iter().map(|id| json!({ "id": id, "status": "claimed", "evidence": "GPT 说重跑不会重复，还没有通过的测试" })).collect();
+                    let steps = [step("改导入循环", "claimed", "GPT 说改好了"), step("补中断后重跑的测试", "in_progress", "")];
+                    and(
+                        quick("continue", "on_track", "导入循环改完了，在补测试"),
+                        json!({
+                            "state": { "milestones": steps, "acceptance": claimed },
+                            "missing": ["resume_twice 测试还没有通过"],
+                            "next_steps": [{ "text": "先让 resume_twice 通过", "done_when": "cargo test import 全部通过", "basis": "验收标准要求重跑不产生重复行" }]
+                        }),
+                    )
+                }
+                _ => {
+                    let met: Vec<Value> =
+                        criteria.iter().map(|id| json!({ "id": id, "status": "met", "evidence": "第 3 轮：cargo test import 14 个全部通过" })).collect();
+                    let followed: Vec<Value> =
+                        ask.blocks.iter().flat_map(|block| numbers(&block.text, 'D')).map(|id| json!({ "id": id, "status": "followed" })).collect();
+                    let steps = [
+                        step("建游标表", "accepted", "迁移 0007 已执行"),
+                        step("改导入循环", "evidenced", "resume_twice 通过"),
+                        step("补中断后重跑的测试", "evidenced", "cargo test import 14 个全部通过"),
+                        step("更新导入文档", "in_progress", ""),
+                    ];
+                    and(
+                        quick("continue", "on_track", "resume_twice 通过了，日志的改动已经单独提交"),
+                        json!({ "state": { "milestones": steps, "acceptance": met }, "decisions": followed }),
+                    )
+                }
+            })
+        }
+    };
+    let doubts = json!({
+        "missing": ["resume_twice 测试还没有通过", "并发导入时怎么处理"],
+        "next_steps": [{ "text": "先让 resume_twice 通过", "done_when": "cargo test import 全部通过", "basis": "" }],
+        "blocking": ["测试 resume_twice 还在失败"]
+    });
+    let careful = json!({
+        "summary": "循环改完了，但“重跑不重复”还没有证据", "verdict": "maybe_off",
+        "claims": [{ "text": "resume_twice 失败，说明重跑仍可能产生重复行", "kind": "risk", "severity": "high", "evidence": "第 2 轮：“重跑不会产生重复行”" }],
+        "next_steps": [{ "text": "先让 resume_twice 通过", "done_when": "cargo test import 全部通过", "basis": "验收标准要求重跑不产生重复行" }],
+        "rework": ["日志格式的改动单独提交，不要混在这次任务里"],
+        "decisions": [{ "question": "日志格式的改动怎么处理？", "options": [{ "label": "单独提交", "cost": "多一次提交" }, { "label": "撤回", "cost": "日志保持原样" }], "recommended": 0, "why": "它不在这次目标里，混在一起不好回退" }],
+        "reply_for_user": "", "uncertain": ["没有看到并发导入的代码"]
+    });
+    let lenient = json!({
+        "summary": "主线在推进，测试还差一步", "verdict": "on_track",
+        "claims": [{ "text": "导入循环的改法和目标一致", "kind": "confirm", "severity": "low", "evidence": "第 2 轮：“导入循环改好了”" }],
+        "next_steps": [{ "text": "先让 resume_twice 通过", "done_when": "cargo test import 全部通过", "basis": "" }],
+        "rework": [], "decisions": [], "reply_for_user": "", "uncertain": []
+    });
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, new_task())
+        .answer(1, Kind::Intake, follow_up())
+        .script(1, Kind::Quick, first_reviewer)
+        .answer(2, Kind::Quick, quick("continue", "on_track", "方向和目标一致"))
+        .answer(2, Kind::Quick, and(quick("continue", "maybe_off", "测试是失败的，却说重跑不会重复"), doubts))
+        .script(1, Kind::Review, camera.then("panel.reviewing", lenient))
+        .answer(2, Kind::Review, careful)
+        .script(1, Kind::Synthesis, adopt_all("maybe_off", "循环改完了，但“重跑不重复”还没有证据：resume_twice 仍然失败"));
+    let bench = Bench::new(settings(2), models);
+    camera.watch(&bench);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传，重复导入不能产生重复行", vec![ran("sqlx migrate run", 0, "Applied 0007"), said("游标表建好了，接下来改导入循环。")]).await;
+    samples.keep("panel.progress", bench.snapshot("th-1"));
+    let tested = ran("cargo test import", 101, "test resume_twice ... FAILED");
+    talk.turn("继续", vec![tested, said("导入循环改好了，顺便把日志格式统一了一下。重跑不会产生重复行。")]).await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["direction"]["differs"].clone(), snap["direction"]["concerns"][0]["seat"].clone()), (json!(true), json!(2)), "{}", snap["direction"]);
+    let decision = snap["decisions"][0]["id"].clone();
+    samples.keep("panel.disagree", snap);
+    let decided = bench.panel("decide", "th-1", json!({ "id": decision, "choice": 0, "how": "send" })).await.unwrap();
+    talk.says(decided["text"].as_str().unwrap()).await;
+    talk.turns.last_mut().unwrap().items.push(Item::Command {
+        id: item_id(),
+        command: "cargo test import".into(),
+        cwd: None,
+        exit_code: None,
+        status: ExecStatus::InProgress,
+        output: String::new(),
+        duration_ms: None,
+    });
+    talk.publish();
+    bench.app.kick("th-1");
+    bench.app.settle().await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["activity"]["doing"], "正在运行 cargo test import", "{}", snap["activity"]);
+    samples.keep("panel.busy", snap);
+    let agreed =
+        and(quick("continue", "on_track", "测试通过了，重跑不再产生重复行"), json!({ "decisions": [{ "id": format!("D{decision}"), "status": "followed" }] }));
+    bench.models.replace(2, Kind::Quick, Ok(agreed));
+    talk.turns.last_mut().unwrap().items.pop();
+    talk.answers(vec![ran("cargo test import", 0, "test result: ok. 14 passed"), said("resume_twice 修好了，测试全部通过；日志格式的改动已经单独提交。")])
+        .await;
+    let snap = bench.snapshot("th-1");
+    assert_eq!((snap["decisions"][0]["follow"].as_str(), snap["goal"]["acceptance"][0]["status"].as_str()), (Some("followed"), Some("met")), "{snap}");
+    samples.keep("panel.followed", snap);
+    camera.develop(&mut samples);
+
     // Every sample of a panel says which conversation state it shows, and none carries a key.
     for (name, value) in &samples.0 {
         if name.starts_with("panel.") {
@@ -1603,6 +1791,18 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         let text = value.to_string();
         assert!(!text.contains("api_key") && !text.contains("sk-"), "{name}");
     }
-    assert_eq!(samples.0.len(), 62);
+    // The shots show the moment they were taken for.
+    for (name, what, shown) in [
+        ("panel.planning", "/plans/state", json!("planning")),
+        ("panel.comparing", "/plans/state", json!("comparing")),
+        ("panel.ask-busy", "/ask/busy", json!(true)),
+        ("panel.checking", "/top/status/text", json!("正在检查第 2 轮…")),
+        ("panel.checking", "/top/stale_note", json!("以下是第 1 轮的评审结果，第 2 轮正在检查")),
+        ("panel.reviewing", "/activity/working_on", json!("reviewing:2")),
+    ] {
+        let shot = &samples.0.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} was not taken")).1;
+        assert_eq!(shot.pointer(what), Some(&shown), "{name} {what}");
+    }
+    assert_eq!(samples.0.len(), 73);
     samples.write();
 }

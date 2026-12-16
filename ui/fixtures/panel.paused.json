@@ -1,6 +1,6 @@
 {
   "version": 47,
-  "now_ms": 1797432064612,
+  "now_ms": 1797444460909,
   "setup_complete": true,
   "known": true,
   "scope": "paused",
@@ -54,8 +54,8 @@
       "round_id": 1,
       "turn": 2,
       "stale": true,
-      "created_ms": 1797432064592,
-      "decided_ms": 1797432064605
+      "created_ms": 1797444460888,
+      "decided_ms": 1797444460901
     }
   ],
   "goal": {
@@ -92,7 +92,7 @@
   "activity": {
     "running": true,
     "doing": null,
-    "since_ms": 1797432064600,
+    "since_ms": 1797444460896,
     "phases": [],
     "not_started": 0,
     "gate": null,
@@ -199,8 +199,8 @@
         "status": "done",
         "summary": "已自动转达 4 条意见",
         "question": "",
-        "created_ms": 1797432064600,
-        "finished_ms": 1797432064600
+        "created_ms": 1797444460896,
+        "finished_ms": 1797444460896
       },
       {
         "id": 1,
@@ -212,8 +212,8 @@
         "status": "done",
         "summary": "方向偏了：这一轮在优化查询，而目标是断点续传",
         "question": "",
-        "created_ms": 1797432064590,
-        "finished_ms": 1797432064592
+        "created_ms": 1797444460886,
+        "finished_ms": 1797444460887
       }
     ]
   },
@@ -245,7 +245,7 @@
   "turns_seen": 3,
   "send_from_turn": 1,
   "events": 5,
-  "last_event_ms": 1797432064600,
+  "last_event_ms": 1797444460896,
   "paused": true,
   "auto_relay": true,
   "auto_gate": false

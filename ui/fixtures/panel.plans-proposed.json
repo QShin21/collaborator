@@ -1,6 +1,6 @@
 {
   "version": 9,
-  "now_ms": 1797432064627,
+  "now_ms": 1797444460923,
   "setup_complete": true,
   "known": true,
   "scope": "ready",
@@ -55,7 +55,7 @@
   "activity": {
     "running": true,
     "doing": null,
-    "since_ms": 1797432064623,
+    "since_ms": 1797444460919,
     "phases": [],
     "not_started": 0,
     "gate": null,
@@ -106,7 +106,7 @@
   "turns_seen": 1,
   "send_from_turn": 1,
   "events": 1,
-  "last_event_ms": 1797432064623,
+  "last_event_ms": 1797444460919,
   "paused": false,
   "auto_relay": true,
   "auto_gate": false

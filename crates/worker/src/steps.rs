@@ -98,7 +98,7 @@ fn failure_summary(ctx: &Ctx, failed: &[SeatFailure]) -> String {
     match failed {
         [] => "没有监督方可以回应。".to_string(),
         [one] => format!("{}：{}", ctx.name_of(one.seat), reason_for(&one.code)),
-        many => many.iter().map(|f| format!("{}：{}", ctx.name_of(f.seat), reason_for(&f.code))).collect::<Vec<_>>().join(" "),
+        many => many.iter().map(|f| format!("{}：{}", ctx.name_of(f.seat), reason_for(&f.code))).collect::<Vec<_>>().join("；"),
     }
 }
 
