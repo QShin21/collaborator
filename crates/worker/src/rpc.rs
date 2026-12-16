@@ -31,7 +31,7 @@ impl Handler for App {
             "home.settings_read" => home::settings_read(self),
             "home.settings_update" => home::settings_update(self, params),
             "home.models" => home::models(self, params).await,
-            "home.open_settings" => home::open_settings(),
+            "home.open_settings" => home::open_settings(self),
             // From the key window, which runs on this machine and is not reachable from the host.
             "settings.connections" => home::connections(self, params),
             "shutdown" => {

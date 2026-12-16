@@ -23,6 +23,7 @@ mod sync;
 mod token;
 
 pub use app::{App, HostFacts};
+pub use home::connection_reason;
 
 use collab_core::util::now_ms;
 use collab_ipc::{Listener, pending};

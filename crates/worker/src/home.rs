@@ -374,10 +374,12 @@ pub(crate) fn connections(app: &App, params: &Value) -> Result<Value, RpcError> 
     Ok(json!({ "settings": settings_view(app, &settings) }))
 }
 
-/// The sentence shown when a reviewer's service cannot be reached.
-pub(crate) fn connection_reason(code: &str, detail: &str) -> String {
+/// The sentence shown when a reviewer's service cannot be reached. `code` is the short code of
+/// the failure (`ProviderError::code`), `detail` what the service or the network layer said.
+pub fn connection_reason(code: &str, detail: &str) -> String {
     match code {
         "auth" => "密钥无效".to_string(),
+        "config" => "地址格式不对。请填以 https:// 开头的完整地址（本机地址可以用 http://）".to_string(),
         "network" | "timeout" => "地址连不上（检查网络或代理）".to_string(),
         "wrong_service" => "这个地址不是所选的服务类型".to_string(),
         "no_key" => "没有保存密钥".to_string(),
@@ -416,9 +418,15 @@ pub(crate) fn models_refused(code: &str, detail: &str) -> RpcError {
 
 /// `open_settings`: open the key window. It is a window of its own because what is typed into
 /// the page passes through the host.
-pub(crate) fn open_settings() -> Result<Value, RpcError> {
+pub(crate) fn open_settings(app: &App) -> Result<Value, RpcError> {
     let exe = worker_exe().ok_or_else(|| RpcError::internal("找不到 Collaborator 的程序文件"))?;
-    collab_platform::process::spawn_detached(&exe, ["settings"], &[]).map_err(|e| RpcError::internal(format!("没能打开密钥设置窗口：{e}")))?;
+    // The window works on the same data as this worker.
+    let mut args = vec!["settings".to_string()];
+    if app.paths.is_overridden() {
+        args.push("--data-dir".to_string());
+        args.push(app.paths.data_dir().to_string_lossy().into_owned());
+    }
+    collab_platform::process::spawn_detached(&exe, args, &[]).map_err(|e| RpcError::internal(format!("没能打开密钥设置窗口：{e}")))?;
     Ok(json!({ "opened": true }))
 }
 
@@ -493,13 +501,15 @@ async fn connections_checked(app: &App, settings: &Settings) -> Vec<Value> {
     seats
 }
 
-/// `health`: facts about the running worker, for `doctor` and the diagnostics tab. With `deep`
-/// it also asks the host for the hooks and each reviewer's service for its models; that takes
-/// seconds and goes out to the network, so it is only done when the user asks for a diagnosis.
+/// `health`: facts about the running worker, for `doctor` and the diagnostics tab. With `hooks`
+/// it also asks the host for the hooks, with `connections` each reviewer's service for its
+/// models, with `deep` both; that takes seconds and goes out to the network, so it is only done
+/// when the user asks for a diagnosis.
 pub(crate) async fn health(app: &App, params: &Value) -> Result<Value, RpcError> {
     let store = &app.store;
     let settings = store.settings().map_err(db)?;
-    let deep = params.get("deep").or_else(|| args(params).get("deep")).and_then(Value::as_bool).unwrap_or(false);
+    let wanted = |name: &str| params.get(name).or_else(|| args(params).get(name)).and_then(Value::as_bool).unwrap_or(false);
+    let deep = wanted("deep");
     let recent = store.recent_threads(1).map_err(db)?;
     let last_thread = match recent.first() {
         Some(summary) => store.thread(&summary.thread_id).map_err(db)?,
@@ -541,8 +551,10 @@ pub(crate) async fn health(app: &App, params: &Value) -> Result<Value, RpcError>
         "jobs_waiting": recent.first().is_some_and(|t| store.has_waiting_jobs(&t.thread_id).unwrap_or(false)),
         "unfinished_rounds": recent.first().map(|t| store.rounds(&t.thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_ASK, s::ROUND_KIND_COMPARE, s::ROUND_KIND_PROPOSAL], None, 10).unwrap_or_default().iter().filter(|r| r.status == s::ROUND_RUNNING).count()),
     });
-    if deep {
+    if deep || wanted("hooks") {
         health["hooks"] = hooks(app).await;
+    }
+    if deep || wanted("connections") {
         health["connections"] = json!(connections_checked(app, &settings).await);
     }
     Ok(health)
