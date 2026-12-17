@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "collab-cli"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "collab-codex",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "collab-codex"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "serde",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "collab-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "getrandom 0.4.4",
  "regex",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "collab-ipc"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "collab-platform",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "collab-mcp"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "collab-ipc",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "collab-platform"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "collab-core",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "collab-providers"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "reqwest",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "collab-storage"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "rusqlite",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "collab-supervision"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "collab-core",
  "collab-providers",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "collab-worker"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "collab-codex",

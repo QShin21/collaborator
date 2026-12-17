@@ -1,6 +1,6 @@
 # Latest release: irm <url> | iex
-# Specific release: & ([scriptblock]::Create((irm <url>))) -Version 0.1.0
-# From disk: powershell -File install.ps1 [-Version 0.1.0]
+# Specific release: & ([scriptblock]::Create((irm <url>))) -Version 0.5.0
+# From disk: powershell -File install.ps1 [-Version 0.5.0]
 # Offline: powershell -File install.ps1 -Package <zip> [-Sha256 <hash>]
 # A checksum given with -Sha256 is the one the package has to match, downloaded or not.
 param(

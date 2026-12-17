@@ -26,7 +26,7 @@ case "$*" in
   'plugin remove collaborator@collaborator-local') rm -f installed ;;
   'plugin list --json --marketplace collaborator-local')
     if [ -f installed ]; then
-      echo '{"installed":[{"pluginId":"collaborator@collaborator-local","installed":true,"enabled":true,"version":"0.1.0"}]}'
+      echo '{"installed":[{"pluginId":"collaborator@collaborator-local","installed":true,"enabled":true,"version":"VERSION"}]}'
     else
       echo '{"installed":[]}'
     fi ;;
@@ -48,7 +48,7 @@ impl Fixture {
         let paths = Paths::at(temp.path().join("data dir"));
         let programs = temp.path().join("program files");
         let codex = temp.path().join("fake-codex");
-        fs::write(&codex, FAKE).unwrap();
+        fs::write(&codex, FAKE.replace("VERSION", env!("CARGO_PKG_VERSION"))).unwrap();
         fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
         let keys = FileStore::new(paths.data_dir().join("dev-credentials.json"));
         Self { temp, paths, programs, codex, keys }
@@ -138,7 +138,7 @@ plugin list --json --marketplace collaborator-local
         )
     );
     let record = record::read(&f.paths).unwrap();
-    assert_eq!(record.version, "0.1.0");
+    assert_eq!(record.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(record.program_dir, f.programs);
     assert_eq!(record.codex_path, Some(f.codex));
     assert_eq!(record.codex_home.as_deref(), Some(f.temp.path()));

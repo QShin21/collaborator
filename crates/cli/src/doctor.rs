@@ -300,7 +300,7 @@ mod tests {
         let now = time::local_day_start_ms(1_797_422_671_000) + (12 * 60 + 7) * 60_000;
         let host = Host {
             codex: Codex { path: r"C:\Users\me\AppData\Local\Programs\ChatGPT\resources\codex.exe".into(), home: None, version: "0.178.0".into() },
-            plugin: Ok(PluginStatus { installed: true, enabled: true, version: Some("0.1.0".into()) }),
+            plugin: Ok(PluginStatus { installed: true, enabled: true, version: Some(env!("CARGO_PKG_VERSION").into()) }),
             hooks: Ok(Hooks { total: 5, trusted: 5 }),
         };
         let health = json!({
@@ -314,7 +314,7 @@ mod tests {
     fn a_healthy_install_has_eight_aligned_rows_and_no_findings() {
         let (facts, now) = healthy();
         let expected = r#"Collaborator 诊断
-程序版本      0.1.0
+程序版本      VERSION
 codex         已找到 0.178.0（C:\Users\me\AppData\Local\Programs\ChatGPT\resources\codex.exe）
 插件          已安装，已启用
 钩子          5 个，其中 5 个已信任
@@ -325,7 +325,7 @@ codex         已找到 0.178.0（C:\Users\me\AppData\Local\Programs\ChatGPT\res
 
 没有发现问题。
 "#;
-        assert_eq!(report(&facts, now), (expected.into(), 0));
+        assert_eq!(report(&facts, now), (expected.replace("VERSION", env!("CARGO_PKG_VERSION")), 0));
     }
 
     #[test]
