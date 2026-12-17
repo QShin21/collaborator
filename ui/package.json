@@ -7,7 +7,7 @@
   "scripts": {
     "build": "node build.mjs",
     "check": "tsc --noEmit -p .",
-    "test": "node build.mjs --tests && node --test .cache/tests/"
+    "test": "node build.mjs --tests && node --test \".cache/tests/*.test.mjs\""
   },
   "devDependencies": {
     "esbuild": "0.28.2",
