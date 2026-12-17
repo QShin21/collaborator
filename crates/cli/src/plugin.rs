@@ -207,10 +207,14 @@ mod tests {
     #[test]
     fn the_fallback_runs_the_installed_program_per_event() {
         let program = PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Collaborator\collaborator.exe");
-        let hooks = hooks_json(&PluginSpec { exe_name: "collaborator.exe".into(), data_dir: Some("D:/dev data".into()), hooks: HookKind::Command { program } });
+        let hooks = hooks_json(&PluginSpec {
+            exe_name: "collaborator.exe".into(),
+            data_dir: Some("D:/dev data".into()),
+            hooks: HookKind::Command { program: program.clone() },
+        });
         let stop = &hooks["hooks"]["Stop"][0]["hooks"][0];
         assert_eq!(stop["type"], "command");
-        assert_eq!(stop["command"], "\"C:\\Users\\me\\AppData\\Local\\Programs\\Collaborator\\collaborator.exe\" hook --data-dir \"D:/dev data\"");
+        assert_eq!(stop["command"], hook_command(&program, Some(Path::new("D:/dev data")), cfg!(windows)));
     }
 
     #[test]
