@@ -1985,6 +1985,7 @@ impl Bench {
 }
 
 mod credentials;
+mod evaluation;
 mod events;
 mod gate;
 mod intensity;
