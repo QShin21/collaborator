@@ -159,7 +159,7 @@ impl Relay {
             return true;
         }
         *last = Some(Instant::now());
-        match collab_platform::process::spawn_detached(&launch.exe, launch.args.clone(), &[]) {
+        match collab_platform::process::spawn_detached(&launch.exe, &launch.args) {
             Ok(pid) => {
                 collab_platform::info!("started the worker (pid {pid})");
                 true

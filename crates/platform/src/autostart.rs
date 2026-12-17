@@ -11,6 +11,15 @@ pub fn command_line(worker_exe: &Path) -> String {
     format!("\"{}\" worker", worker_exe.display())
 }
 
+/// Make the registration match the user's choice. A worker that uses another data directory
+/// (development and tests) leaves the registration of the real one alone.
+pub fn apply(paths: &crate::Paths, on: bool, worker_exe: &Path) -> Result<()> {
+    if paths.is_overridden() {
+        return Ok(());
+    }
+    if on { enable(worker_exe) } else { disable() }
+}
+
 /// Register `worker_exe` to start at sign-in, replacing an earlier registration.
 pub fn enable(worker_exe: &Path) -> Result<()> {
     #[cfg(windows)]

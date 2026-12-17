@@ -255,7 +255,7 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     if !stop_worker(&options.paths) {
         problems.push("后台进程没有在规定时间内停止。".into());
     }
-    if let Err(e) = collab_platform::autostart::disable() {
+    if let Err(e) = collab_platform::autostart::apply(&options.paths, false, &options.program_dir) {
         problems.push(format!("取消随登录启动失败：{e}"));
     }
     let _ = writeln!(out, "完成");
@@ -265,7 +265,7 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     let recorded = record::read(&options.paths);
     let codex_path = options.codex.clone().or_else(|| recorded.as_ref().and_then(|r| r.codex_path.clone()));
     let codex_home = options.codex_home.clone().or_else(|| recorded.as_ref().and_then(|r| r.codex_home.clone()));
-    match codexcli::find(codex_path.as_deref(), codex_home.as_deref()).or_else(|| codexcli::find(None, codex_home.as_deref())) {
+    match codexcli::find_recorded(codex_path.as_deref(), codex_home.as_deref()) {
         Some(codex) => {
             let _ = codex.run(&["plugin", "remove", &format!("{PLUGIN_NAME}@{MARKET_NAME}")]);
             let _ = codex.run(&["plugin", "marketplace", "remove", MARKET_NAME]);
@@ -296,6 +296,8 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     if let Err(e) = collab_platform::process::remove_dir_now_or_after_exit(&options.program_dir) {
         problems.push(format!("删除程序文件失败：{e}"));
     }
+    // The app, still running, may have started the worker again in the meantime.
+    let _ = collab_platform::autostart::apply(&options.paths, false, &options.program_dir);
     let _ = writeln!(out, "完成\n");
 
     if options.purge {

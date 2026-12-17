@@ -17,6 +17,7 @@ struct Facts {
     logs: PathBuf,
     host: Option<Host>,
     worker: Worker,
+    inside_package: bool,
 }
 
 struct Host {
@@ -47,9 +48,12 @@ pub fn run(paths: &Paths, args: &Args) -> i32 {
 
 async fn collect(paths: &Paths, args: &Args) -> Facts {
     let record = crate::record::read(paths).unwrap_or_default();
-    let path = args.value("--codex").map(PathBuf::from).or(record.codex_path);
     let home = args.value("--codex-home").map(PathBuf::from).or(record.codex_home);
-    let host = match codexcli::find(path.as_deref(), home.as_deref()) {
+    let codex = match args.value("--codex") {
+        Some(path) => codexcli::find(Some(path.as_ref()), home.as_deref()),
+        None => codexcli::find_recorded(record.codex_path.as_deref(), home.as_deref()),
+    };
+    let host = match codex {
         Some(codex) => {
             let plugin = codex.plugin_status();
             let hooks = collab_codex::list_hooks(&codex.path, codex.home.as_deref(), paths.data_dir(), Duration::from_secs(20))
@@ -62,7 +66,7 @@ async fn collect(paths: &Paths, args: &Args) -> Facts {
     };
     let worker = check_worker(paths, args.has("--no-start")).await;
     let exe = std::env::current_exe().unwrap_or_else(|_| record.program_dir.join(collab_platform::paths::exe_name("collaborator")));
-    Facts { exe, logs: paths.log_dir(), host, worker }
+    Facts { exe, logs: paths.log_dir(), host, worker, inside_package: collab_platform::package::inside() }
 }
 
 fn count_hooks(hooks: Vec<HookInfo>) -> Hooks {
@@ -129,6 +133,11 @@ fn report(facts: &Facts, now: i64) -> (String, usize) {
         }
     };
     let worker = worker_line(facts, now, &mut problems);
+    if facts.inside_package {
+        problems.add("这次诊断是在 ChatGPT 的应用环境里运行的，结果可能不准。", "从开始菜单打开 PowerShell，再运行一次诊断。");
+    } else if matches!(&facts.worker, Worker::Running { health, .. } if health["inside_package"] == true) {
+        problems.add("后台进程运行在 ChatGPT 的应用环境里，它保存的记录和其他程序看到的不是同一份。", "完全退出 ChatGPT 桌面应用，等几秒后再运行一次诊断。");
+    }
     let (database, supervisors, event) = match &facts.worker {
         Worker::Running { health, .. } => (database_line(&health["database"]), supervisors_line(health, &mut problems), event_line(health, now)),
         _ => (NO_WORKER.into(), NO_WORKER.into(), NO_WORKER.into()),
@@ -298,7 +307,7 @@ mod tests {
             "started_ms": now - 3 * 3_600_000, "database":{"threads":12,"bytes":4194304}, "last_event_ms":now - 180_000,
             "connections":[{"name":"Claude","ok":true},{"name":"Gemini","ok":true}], "setup_complete":true, "extra":true
         });
-        (Facts { exe: "cli".into(), logs: "logs".into(), host: Some(host), worker: Worker::Running { started: false, health } }, now)
+        (Facts { exe: "cli".into(), logs: "logs".into(), host: Some(host), worker: Worker::Running { started: false, health }, inside_package: false }, now)
     }
 
     #[test]

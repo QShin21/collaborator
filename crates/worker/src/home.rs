@@ -226,7 +226,7 @@ fn apply(settings: &mut Settings, patch: &Map<String, Value>, now: i64) -> Resul
     Ok(consented)
 }
 
-fn worker_exe() -> Option<PathBuf> {
+pub(crate) fn worker_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
@@ -259,13 +259,12 @@ pub(crate) fn settings_update(app: &App, params: &Value) -> Result<Value, RpcErr
     if settings == before {
         return Ok(json!({ "settings": settings_view(app, &settings) }));
     }
-    if settings.autostart != before.autostart {
-        let changed = match (settings.autostart, worker_exe()) {
-            (true, Some(exe)) => collab_platform::autostart::enable(&exe),
-            (true, None) => Ok(()),
-            (false, _) => collab_platform::autostart::disable(),
-        };
-        if let Err(e) = changed {
+    // It is on by default, and takes effect once the user has finished setting up.
+    if (settings.autostart != before.autostart || settings.setup_complete() != before.setup_complete())
+        && let Some(exe) = worker_exe()
+    {
+        let on = settings.autostart && settings.setup_complete();
+        if let Err(e) = collab_platform::autostart::apply(&app.paths, on, &exe) {
             collab_platform::warn!("the start-at-sign-in setting could not be changed: {e}");
             return Err(RpcError::new("autostart", format!("没保存上：{e}")));
         }
@@ -448,7 +447,7 @@ pub(crate) fn open_settings(app: &App) -> Result<Value, RpcError> {
         args.push("--data-dir".to_string());
         args.push(app.paths.data_dir().to_string_lossy().into_owned());
     }
-    collab_platform::process::spawn_detached(&exe, args, &[]).map_err(|e| RpcError::internal(format!("没能打开密钥设置窗口：{e}")))?;
+    collab_platform::process::spawn_detached(&exe, &args).map_err(|e| RpcError::internal(format!("没能打开密钥设置窗口：{e}")))?;
     Ok(json!({ "opened": true }))
 }
 
@@ -494,7 +493,7 @@ pub(crate) fn overview(app: &App, params: &Value) -> Result<Value, RpcError> {
 
 async fn hooks(app: &App) -> Value {
     let host = app.host();
-    let Some(codex) = host.codex_path.as_deref().map(PathBuf::from).filter(|p| p.is_file()).or_else(|| collab_platform::process::find_on_path("codex")) else {
+    let Some(codex) = crate::history::codex_path(&host) else {
         return json!({ "ok": false, "reason": crate::history::reason_for("no_codex") });
     };
     let home = host.codex_home.as_deref().map(PathBuf::from);
@@ -567,7 +566,7 @@ pub(crate) async fn health(app: &App, params: &Value) -> Result<Value, RpcError>
             "bytes": store.size_bytes().map_err(db)?,
             "schema": store.schema_version().map_err(db)?,
         },
-        "pending_events": pending::len(&app.paths.pending_dir()),
+        "pending_events": app.paths.pending_dirs().iter().map(|dir| pending::len(dir)).sum::<usize>(),
         "last_event_ms": store.last_event_ms().map_err(db)?,
         "host": app.host(),
         "setup_complete": settings.setup_complete(),
@@ -584,6 +583,9 @@ pub(crate) async fn health(app: &App, params: &Value) -> Result<Value, RpcError>
         "jobs_waiting": recent.first().is_some_and(|t| store.has_waiting_jobs(&t.thread_id).unwrap_or(false)),
         "unfinished_rounds": recent.first().map(|t| store.rounds(&t.thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_ASK, s::ROUND_KIND_COMPARE, s::ROUND_KIND_PROPOSAL], None, 10).unwrap_or_default().iter().filter(|r| r.status == s::ROUND_RUNNING).count()),
     });
+    if collab_platform::package::inside() {
+        health["inside_package"] = json!(true);
+    }
     if deep || wanted("hooks") {
         health["hooks"] = hooks(app).await;
     }

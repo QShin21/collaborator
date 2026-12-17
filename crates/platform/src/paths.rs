@@ -47,6 +47,18 @@ impl Paths {
         self.data_dir.join("pending")
     }
 
+    /// Every place queued events may be: the queue itself, and what a program inside the ChatGPT
+    /// app's package environment sees as the queue.
+    pub fn pending_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![self.pending_dir()];
+        if cfg!(windows)
+            && let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        {
+            dirs.extend(crate::package::private_copy(&dirs[0], &local));
+        }
+        dirs
+    }
+
     /// The local plugin marketplace `install` generates for the host.
     pub fn market_dir(&self) -> PathBuf {
         self.data_dir.join("marketplace")

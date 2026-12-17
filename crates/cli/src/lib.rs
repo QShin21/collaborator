@@ -62,6 +62,11 @@ pub fn collaborator_main() -> i32 {
     };
     let paths = paths_of(&args);
     let mut stdout = std::io::stdout();
+    if matches!(args.command.as_deref(), Some("install" | "uninstall")) && collab_platform::package::inside() {
+        // What they write would only exist for the app itself.
+        eprintln!("这个终端运行在 ChatGPT 的应用环境里，在这里安装或卸载不会真正生效。\n请从开始菜单打开 PowerShell，再运行一次。");
+        return 1;
+    }
     match args.command.as_deref() {
         Some("mcp") => serve_mcp(&paths),
         Some("hook") => hookcmd::run(&paths),
@@ -141,10 +146,25 @@ pub fn collaboratorw_main() -> i32 {
     let Ok(args) = Args::parse(std::env::args().skip(1)) else { return 2 };
     let paths = paths_of(&args);
     match args.command.as_deref() {
+        Some("worker") if leave_package(&args) => 0,
         Some("worker") => run_worker(paths, args.has("--stderr")),
         Some("settings") => keywindow::run(paths),
         _ => 2,
     }
+}
+
+/// The worker shares its files and the sign-in registration with programs outside the ChatGPT
+/// app, so it must not run in the app's package environment. Leaving takes two steps: the first
+/// process started is still inside, and what that one starts is outside. Returns whether another
+/// process has taken over; when leaving fails the worker runs where it is, and `doctor` says so.
+fn leave_package(args: &Args) -> bool {
+    if !collab_platform::package::inside() || args.has("--left") {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut rest: Vec<String> = std::env::args().skip(1).filter(|arg| arg != "--leaving").collect();
+    rest.push(if args.has("--leaving") { "--left" } else { "--leaving" }.into());
+    collab_platform::process::spawn_detached(&exe, &rest).is_ok()
 }
 
 fn run_worker(paths: Paths, log_to_stderr: bool) -> i32 {

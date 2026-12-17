@@ -15,7 +15,7 @@ pub enum StartError {
 /// untrusted endpoint must reach the caller instead of starting a competing worker.
 pub async fn start(paths: &Paths, client: &Client) -> Result<(), StartError> {
     let launch = record::worker_launch(paths).ok_or(StartError::Missing)?;
-    process::spawn_detached(&launch.exe, launch.args, &[]).map_err(|_| StartError::Failed)?;
+    process::spawn_detached(&launch.exe, &launch.args).map_err(|_| StartError::Failed)?;
     timeout(Duration::from_secs(10), async {
         loop {
             sleep(Duration::from_millis(200)).await;

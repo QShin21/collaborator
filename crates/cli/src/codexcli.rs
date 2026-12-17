@@ -12,37 +12,14 @@ pub struct Codex {
     pub home: Option<PathBuf>,
 }
 
-/// Places a `codex` that belongs to the ChatGPT desktop app may be found, most telling first:
-/// one that is running right now, then the usual install locations, then `PATH`.
+/// Places a `codex` that belongs to the ChatGPT desktop app may be found.
 pub fn candidates() -> Vec<PathBuf> {
-    let mut list = collab_platform::process::running_exes_named("codex");
-    #[cfg(windows)]
-    {
-        let name = "codex.exe";
-        for var in ["LOCALAPPDATA", "ProgramFiles"] {
-            if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
-                list.push(base.join("Programs").join("ChatGPT").join("resources").join(name));
-                list.push(base.join("ChatGPT").join("resources").join(name));
-                list.push(base.join("OpenAI").join("Codex").join("bin").join(name));
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        list.push(PathBuf::from("/usr/lib/chatgpt/resources/codex"));
-        list.push(PathBuf::from("/opt/ChatGPT/resources/codex"));
-        list.push(PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex"));
-    }
-    if let Some(on_path) = collab_platform::process::find_on_path("codex") {
-        list.push(on_path);
-    }
-    let mut unique: Vec<PathBuf> = Vec::new();
-    for path in list {
-        if !unique.contains(&path) {
-            unique.push(path);
-        }
-    }
-    unique
+    collab_platform::process::codex_candidates()
+}
+
+/// The recorded program while it still exists; the app's updates move it.
+pub fn find_recorded(recorded: Option<&Path>, home: Option<&Path>) -> Option<Codex> {
+    recorded.and_then(|path| find(Some(path), home)).or_else(|| find(None, home))
 }
 
 /// The first candidate that exists and answers `--version`. `explicit` is tried alone.

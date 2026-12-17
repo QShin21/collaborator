@@ -91,6 +91,13 @@ pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     let store = Store::open(&paths.db())?;
     let parts = app::Parts::real(&paths);
     let (app, mut shutdown, revisit) = recover(paths, store, parts)?;
+    // The program may have moved since it was registered.
+    if app.store.settings().is_ok_and(|settings| settings.setup_complete() && settings.autostart)
+        && let Some(exe) = home::worker_exe()
+        && let Err(e) = collab_platform::autostart::apply(&app.paths, true, &exe)
+    {
+        collab_platform::warn!("the start-at-sign-in setting could not be changed: {e}");
+    }
     for thread_id in &revisit {
         app.kick(thread_id);
     }
@@ -146,7 +153,9 @@ async fn stop_signal() {
 
 /// Take in the events that were queued while no worker was running.
 fn replay_pending(app: &App) {
-    let events = pending::drain(&app.paths.pending_dir(), now_ms());
+    let now = now_ms();
+    let mut events: Vec<_> = app.paths.pending_dirs().iter().flat_map(|dir| pending::drain(dir, now)).collect();
+    events.sort_by_key(|event| event.envelope.received_at_ms);
     if events.is_empty() {
         return;
     }
@@ -169,7 +178,7 @@ async fn housekeeping(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
         }
         // An event can be queued in the instant between a caller finding no worker and this
         // worker starting to listen; keep looking.
-        if pending::len(&app.paths.pending_dir()) > 0 {
+        if app.paths.pending_dirs().iter().any(|dir| pending::len(dir) > 0) {
             replay_pending(&app);
         }
         let now = now_ms();
