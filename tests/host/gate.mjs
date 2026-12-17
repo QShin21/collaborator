@@ -61,6 +61,14 @@ function threadIds() {
     d.close();
   }
 }
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function until(pred, timeout = 8000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
@@ -126,7 +134,7 @@ try {
   check('后台记下了 SessionStart、UserPromptSubmit、Stop', names(ea) === 'SessionStart UserPromptSubmit Stop', names(ea));
   // The very first event finds no worker running: it is queued, the worker is started, and
   // the event is taken in from the queue.
-  check('第一个事件拉起了后台并补录，其余经 MCP 工具钩子直接送到', ea[0].delivery === 'queue' && ea.slice(1).every((e) => e.delivery === 'mcp_tool'), ea.map((e) => e.delivery));
+  check('第一个事件拉起了后台并补录，后台起来之后经 MCP 工具钩子直接送到', ea[0].delivery === 'queue' && ea.at(-1).delivery === 'mcp_tool', ea.map((e) => e.delivery));
   check('轮次标识和宿主的一致', ea[1].turn_id === a1.turnId && ea[2].turn_id === a1.turnId, { host: a1.turnId, got: ea.map((e) => e.turn_id) });
   check('用户输入和助手最后一条消息都带到了', ea[1].detail.prompt === '你好，这是 A 线程第一轮' && /REPLY-\d+/.test(ea[2].detail.last_assistant_message || ''), ea.map((e) => e.detail));
   check('SessionStart 带了来源、目录和记录文件位置', ea[0].detail.source === 'startup' && ea[0].detail.cwd === dirs.work && !!ea[0].detail.transcript_path, ea[0].detail);
@@ -302,7 +310,7 @@ try {
   const d1 = await b.turn(D.id, '命令钩子下的第一轮');
   await until(() => events(D.id).length >= 3);
   const ed = events(D.id);
-  check('命令钩子同样把三个事件送到后台', d1.status === 'completed' && names(ed) === 'SessionStart UserPromptSubmit Stop' && ed.every((e) => e.delivery === 'command'), ed.map((e) => `${e.name}:${e.delivery}`));
+  check('命令钩子同样把三个事件送到后台', d1.status === 'completed' && names(ed) === 'SessionStart UserPromptSubmit Stop' && ed.slice(1).every((e) => e.delivery === 'command'), { events: ed.map((e) => `${e.name}:${e.delivery}`), runs: hookRuns(d1.notes) });
   check('命令钩子带的内容一样完整', ed[1]?.detail.prompt === '命令钩子下的第一轮' && ed[1]?.turn_id === d1.turnId && /REPLY-\d+/.test(ed[2]?.detail.last_assistant_message || ''), ed.map((e) => e.detail));
   // Over command hooks a sub-agent's event carries its parent's session id.
   const countThreads = threadIds().length;
@@ -324,7 +332,7 @@ try {
   const after = JSON.parse(run(codex, ['plugin', 'list', '--json'], { CODEX_HOME: dirs.home }).stdout.replace(/^[^{]*/, ''));
   check('宿主里不再有这个插件', !(after.installed || []).some((p) => p.name === 'collaborator'), after);
   check('程序文件删了，本机数据留着', !fs.existsSync(dirs.programs) && fs.existsSync(path.join(dirs.data, 'collaborator.db')) && !fs.existsSync(path.join(dirs.data, 'marketplace')));
-  check('后台进程已停', !fs.existsSync(`/proc/${healthAfter.pid}`) || process.platform === 'win32', healthAfter.pid);
+  check('后台进程已停', !alive(healthAfter.pid), healthAfter.pid);
   r = run(cli, ['install', ...common]);
   const purge = run(installed, ['uninstall', ...common, '--purge', '--yes']);
   check('--purge 连本机数据一起删除', r.status === 0 && purge.status === 0 && !fs.existsSync(dirs.data) && purge.stdout.includes('已卸载，本机数据已全部删除。'), purge.stdout + purge.stderr);

@@ -1,47 +1,64 @@
 //! Starting and inspecting processes.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 
 /// Start a program that keeps running after this process exits, with no window and no inherited
 /// standard streams.
-pub fn spawn_detached<I, S>(exe: &Path, args: I, envs: &[(String, String)]) -> std::io::Result<u32>
-where
-    I: IntoIterator<Item = S> + Clone,
-    S: AsRef<OsStr>,
-{
-    let build = |extra_flags: u32| {
-        let mut cmd = Command::new(exe);
-        cmd.args(args.clone()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        for (k, v) in envs {
-            cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | extra_flags);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            let _ = extra_flags;
-            cmd.process_group(0);
-        }
-        cmd
-    };
-    // The host may run its helpers inside a job object that ends them together with the host.
-    // Ask to leave that job; when the job does not allow it, start inside it rather than fail.
+pub fn spawn_detached(exe: &Path, args: &[String]) -> std::io::Result<u32> {
     #[cfg(windows)]
     {
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        if let Ok(child) = build(CREATE_BREAKAWAY_FROM_JOB).spawn() {
-            return Ok(child.id());
+        crate::win::process::spawn_alone(exe, args)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(exe);
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        command.spawn().map(|child| child.id())
+    }
+}
+
+/// One argument of a Windows command line, quoted so that the started program reads it back
+/// unchanged.
+#[cfg(any(windows, test))]
+pub(crate) fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        // Backslashes are doubled only in front of a quote.
+        let count = if c == '"' { backslashes * 2 + 1 } else { backslashes };
+        out.extend(std::iter::repeat_n('\\', count));
+        backslashes = 0;
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Places the host's `codex` may be found when nobody said where it is: one that is running, the
+/// installed ChatGPT desktop app, then `PATH`.
+pub fn codex_candidates() -> Vec<PathBuf> {
+    let mut list = running_exes_named("codex");
+    list.extend(crate::package::codex_programs());
+    list.extend(find_on_path("codex"));
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for path in list {
+        if !unique.contains(&path) {
+            unique.push(path);
         }
     }
-    build(0).spawn().map(|child| child.id())
+    unique
 }
 
 /// The executable of the nearest ancestor process whose file name (without extension) is `stem`,
@@ -189,6 +206,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn arguments_survive_the_windows_command_line() {
+        assert_eq!(quote_arg("--data-dir"), "--data-dir");
+        assert_eq!(quote_arg(r"C:\Users\a\x"), r"C:\Users\a\x");
+        assert_eq!(quote_arg(r"C:\Users\张 三\"), r#""C:\Users\张 三\\""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_arg(""), r#""""#);
+    }
+
+    #[test]
     fn this_process_has_a_parent_and_an_executable() {
         let me = std::process::id();
         let (parent, name) = parent_of(me).unwrap();
@@ -206,11 +232,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn detached_child_outlives_the_call_and_gets_the_environment() {
+    fn a_detached_child_outlives_the_call() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("out.txt");
-        let script = format!("printf %s \"$COLLAB_TEST_VALUE\" > '{}'", out.display());
-        let pid = spawn_detached(Path::new("/bin/sh"), ["-c", script.as_str()], &[("COLLAB_TEST_VALUE".into(), "hello".into())]).unwrap();
+        let script = format!("printf hello > '{}'", out.display());
+        let pid = spawn_detached(Path::new("/bin/sh"), &["-c".into(), script]).unwrap();
         assert!(pid > 0);
         for _ in 0..100 {
             if std::fs::read_to_string(&out).is_ok_and(|s| s == "hello") {

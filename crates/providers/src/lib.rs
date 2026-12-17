@@ -157,11 +157,22 @@ pub struct ChatFailure {
     pub attempts: u32,
 }
 
+// Also wipe the credential if validation fails before there is a Provider to drop.
+struct ApiKey(String);
+
+impl Drop for ApiKey {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
 pub struct Provider {
     kind: ProviderKind,
     root: String,
     host: String,
-    key: String,
+    key: ApiKey,
     transport: Arc<dyn Transport>,
     models: Mutex<HashMap<String, chat::History>>,
 }
@@ -178,6 +189,7 @@ impl Provider {
 
     fn build(connection: Connection, transport: Option<Arc<dyn Transport>>) -> Result<Provider, ProviderError> {
         let Connection { kind, base_url, api_key, proxy } = connection;
+        let key = ApiKey(api_key);
         let url = transport::base_url(&base_url)?;
         let host = url.host_str().ok_or_else(|| ProviderError::Config("Missing host".into()))?.to_owned();
         let local = transport::is_local(&host);
@@ -185,7 +197,7 @@ impl Provider {
             return Err(ProviderError::Config("HTTPS required except on loopback".into()));
         }
         let proxy = proxy.as_deref().map(transport::proxy).transpose()?;
-        if reqwest::header::HeaderValue::from_str(&api_key).is_err() {
+        if reqwest::header::HeaderValue::from_str(&key.0).is_err() {
             return Err(ProviderError::Config("Invalid API key header".into()));
         }
         let root = url.as_str().trim_end_matches('/');
@@ -201,7 +213,7 @@ impl Provider {
             Some(custom) => custom,
             None => Arc::new(transport::client(local, proxy)?),
         };
-        Ok(Self { kind, root: root.trim_end_matches('/').to_owned(), host, key: api_key, transport, models: Mutex::default() })
+        Ok(Self { kind, root: root.trim_end_matches('/').to_owned(), host, key, transport, models: Mutex::default() })
     }
 
     pub fn kind(&self) -> ProviderKind {
@@ -212,11 +224,11 @@ impl Provider {
         let mut headers = vec![("user-agent".into(), transport::user_agent()), ("content-type".into(), "application/json".into())];
         match self.kind {
             ProviderKind::Anthropic => {
-                headers.push(("x-api-key".into(), self.key.clone()));
+                headers.push(("x-api-key".into(), self.key.0.clone()));
                 headers.push(("anthropic-version".into(), "2026-10-21".into()));
             }
-            ProviderKind::Gemini => headers.push(("x-goog-api-key".into(), self.key.clone())),
-            ProviderKind::OpenAiCompatible => headers.push(("authorization".into(), format!("Bearer {}", self.key))),
+            ProviderKind::Gemini => headers.push(("x-goog-api-key".into(), self.key.0.clone())),
+            ProviderKind::OpenAiCompatible => headers.push(("authorization".into(), format!("Bearer {}", self.key.0))),
         }
         headers
     }

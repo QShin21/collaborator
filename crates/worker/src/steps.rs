@@ -251,6 +251,17 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
     working(app, ctx, None);
 }
 
+fn turn_signals(app: &App, ctx: &Ctx, number: u32) -> Signals {
+    let mut signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    // Some histories omit compaction even though the host announced it.
+    if !signals.compacted
+        && let Some(turn) = ctx.turn(number)
+    {
+        signals.compacted = app.store.was_compacted(ctx.thread_id(), &turn.id).unwrap_or(false);
+    }
+    signals
+}
+
 /// Ask the fast models about one finished turn and write down what they say.
 async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, Signals)> {
     let turn = ctx.turn(number)?;
@@ -280,7 +291,7 @@ async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, S
     log_db("a turn could not be marked", app.store.set_turn_check(&thread_id, &turn_id, s::CHECK_RUNNING, None, None, None, version, now_ms()));
     working(app, ctx, Some(format!("checking:{number}")));
 
-    let signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let signals = turn_signals(app, ctx, number);
     let sent = sent_decisions(app, ctx, number);
     let coverage = if ctx.settings.intensity == Intensity::Economy { Coverage::One } else { Coverage::All };
     let outcome = {
@@ -493,7 +504,7 @@ async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, fo
     }
     working(app, ctx, Some(format!("reviewing:{number}")));
     let seed = format!("{}:{round}", ctx.thread_id());
-    let signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let signals = turn_signals(app, ctx, number);
     let sent = sent_decisions(app, ctx, number);
     let notes: Vec<(Seat, String)> = checked.map(|c| ctx.seats.iter().map(|seat| (*seat, c.note_of(*seat))).collect()).unwrap_or_default();
     let (outcome, first_turn) = {

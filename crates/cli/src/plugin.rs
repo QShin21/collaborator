@@ -121,16 +121,27 @@ pub fn hooks_json(spec: &PluginSpec) -> Value {
                 json!({ "type": "mcp_tool", "server": collab_mcp::SERVER_NAME, "tool": "observe", "timeout": timeout, "input": input })
             }
             HookKind::Command { program } => {
-                let mut command = format!("\"{}\" hook", program.display());
-                if let Some(dir) = &spec.data_dir {
-                    command.push_str(&format!(" --data-dir \"{}\"", dir.display()));
-                }
+                let command = hook_command(program, spec.data_dir.as_deref(), cfg!(windows));
                 json!({ "type": "command", "command": command, "timeout": timeout })
             }
         };
         hooks.insert(event.into(), json!([{ "hooks": [hook] }]));
     }
     json!({ "hooks": hooks })
+}
+
+/// The command line of a command hook. On Windows the host hands it to PowerShell, where a quoted
+/// path is only a string until `&` calls it, and only single quotes keep `$` as it is.
+fn hook_command(program: &Path, data_dir: Option<&Path>, powershell: bool) -> String {
+    let quote = |path: &Path| match powershell {
+        true => format!("'{}'", path.display().to_string().replace('\'', "''")),
+        false => format!("\"{}\"", path.display()),
+    };
+    let mut command = format!("{}{} hook", if powershell { "& " } else { "" }, quote(program));
+    if let Some(dir) = data_dir {
+        command.push_str(&format!(" --data-dir {}", quote(dir)));
+    }
+    command
 }
 
 /// Write the marketplace under `market_dir`, replacing a previous one, and copy `cli_exe` into
@@ -164,6 +175,13 @@ mod tests {
 
     fn spec(hooks: HookKind) -> PluginSpec {
         PluginSpec { exe_name: "collaborator.exe".into(), data_dir: None, hooks }
+    }
+
+    #[test]
+    fn a_command_hook_is_called_the_way_the_hosts_shell_needs() {
+        let (program, data) = (Path::new("/p q/it's $x/c"), Path::new("/d"));
+        assert_eq!(hook_command(program, Some(data), true), "& '/p q/it''s $x/c' hook --data-dir '/d'");
+        assert_eq!(hook_command(program, None, false), "\"/p q/it's $x/c\" hook");
     }
 
     #[test]

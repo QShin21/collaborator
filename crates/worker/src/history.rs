@@ -65,13 +65,8 @@ impl HostHistory {
     }
 }
 
-fn codex_path(host: &HostFacts) -> Option<PathBuf> {
-    host.codex_path
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| collab_platform::process::running_exes_named("codex").into_iter().next())
-        .or_else(|| collab_platform::process::find_on_path("codex"))
+pub(crate) fn codex_path(host: &HostFacts) -> Option<PathBuf> {
+    host.codex_path.as_deref().map(PathBuf::from).filter(|path| path.is_file()).or_else(|| collab_platform::process::codex_candidates().into_iter().next())
 }
 
 impl HistorySource for HostHistory {

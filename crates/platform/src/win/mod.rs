@@ -1,6 +1,7 @@
 //! Windows implementations. Everything `unsafe` in this crate is in this module tree.
 
 pub mod creds;
+pub mod package;
 pub mod process;
 pub mod registry;
 pub mod security;

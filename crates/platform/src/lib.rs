@@ -9,6 +9,7 @@ pub mod console;
 pub mod creds;
 pub mod endpoint;
 pub mod log;
+pub mod package;
 pub mod paths;
 pub mod process;
 pub mod time;

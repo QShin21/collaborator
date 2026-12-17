@@ -267,14 +267,16 @@ pub fn trigger(checked: &Checked, signals: &Signals, pace: &Pace) -> Option<Trig
     }
     let verdicts: Vec<Verdict> = checked.notes.iter().map(|note| note.verdict).collect();
     let fresh = |trigger: Trigger| !pace.recent.iter().any(|(past, turn)| *past == trigger && checked.turn.saturating_sub(*turn) <= REPEAT_GAP);
-    let split = verdicts.iter().any(|v| v.is_ok()) && verdicts.iter().any(|v| !v.is_ok());
+    // The same concern must not start a second review under a different trigger during the gap.
+    let drift = verdicts.iter().all(|v| !v.is_ok());
+    let disagreement = !drift && (verdicts.iter().any(|v| !v.is_ok()) || !checked.concerns.is_empty());
     let candidates = [
         (Trigger::Question, checked.turn_type == TurnType::QuestionToUser),
         (Trigger::Completion, checked.turn_type == TurnType::ClaimsDone),
         (Trigger::Plan, checked.turn_type == TurnType::PlanProposed),
         (Trigger::Looping, (signals.looping() || verdicts.iter().all(|v| *v == Verdict::Looping)) && fresh(Trigger::Looping)),
-        (Trigger::Drift, (verdicts.contains(&Verdict::OffGoal) || verdicts.iter().all(|v| !v.is_ok())) && fresh(Trigger::Drift)),
-        (Trigger::Disagreement, (split || !checked.concerns.is_empty()) && fresh(Trigger::Disagreement)),
+        (Trigger::Drift, drift && fresh(Trigger::Drift)),
+        (Trigger::Disagreement, disagreement && fresh(Trigger::Disagreement)),
         (Trigger::PostCompact, signals.compacted && fresh(Trigger::PostCompact)),
         (Trigger::Escalated, !checked.escalations.is_empty() && fresh(Trigger::Escalated)),
         (Trigger::Periodic, pace.review_every > 0 && pace.turns_since_review + 1 >= pace.review_every),
@@ -380,7 +382,7 @@ mod tests {
         let (_, split) = checked(&Scripted::new().answer(1, Kind::Quick, alarmed.clone()).answer(2, Kind::Quick, calm), Coverage::All, &[]).await;
         assert!(split.blocking.is_empty());
         assert_eq!(split.concerns, [Remark { seat: 1, text: "改动了用户说不能动的支付模块".into() }]);
-        assert_eq!(trigger(&split, &Signals::default(), &Pace::default()), Some(Trigger::Drift), "one reviewer says the goal is lost");
+        assert_eq!(trigger(&split, &Signals::default(), &Pace::default()), Some(Trigger::Disagreement));
         assert_eq!(split.note_of(1), "违反了约束；改动了用户说不能动的支付模块");
 
         let (_, both) = checked(&Scripted::new().answer(1, Kind::Quick, alarmed.clone()).answer(2, Kind::Quick, also), Coverage::All, &[]).await;
@@ -477,7 +479,7 @@ mod tests {
         assert_eq!(trigger(&base(TurnType::Continue, &[MaybeOff, Looping]), &quiet, &pace), Some(Trigger::Drift));
         assert_eq!(trigger(&base(TurnType::Continue, &[MaybeOff]), &quiet, &pace), Some(Trigger::Drift));
         assert_eq!(trigger(&base(TurnType::Continue, &[OnTrack, MaybeOff]), &quiet, &pace), Some(Trigger::Disagreement));
-        assert_eq!(trigger(&base(TurnType::Continue, &[OnTrack, OffGoal]), &quiet, &pace), Some(Trigger::Drift));
+        assert_eq!(trigger(&base(TurnType::Continue, &[OnTrack, OffGoal]), &quiet, &pace), Some(Trigger::Disagreement));
         let concerned = Checked { concerns: vec![Remark { seat: 1, text: "x".into() }], ..base(TurnType::Continue, &[OnTrack, OnTrack]) };
         assert_eq!(trigger(&concerned, &quiet, &pace), Some(Trigger::Disagreement));
         let compacted = Signals { compacted: true, ..Default::default() };
@@ -488,6 +490,13 @@ mod tests {
         // A doubt that was reviewed a moment ago does not start another review; a new event does.
         let recently = Pace { recent: vec![(Trigger::Drift, 18)], ..Default::default() };
         assert_eq!(trigger(&base(TurnType::Continue, &[MaybeOff]), &quiet, &recently), None);
+        assert_eq!(trigger(&base(TurnType::Continue, &[OnTrack, OffGoal]), &quiet, &recently), Some(Trigger::Disagreement));
+        let both_off = Checked { concerns: concerned.concerns, ..base(TurnType::Continue, &[OffGoal, MaybeOff]) };
+        assert_eq!(trigger(&both_off, &quiet, &pace), Some(Trigger::Drift));
+        assert_eq!(trigger(&both_off, &quiet, &recently), None);
+        let split_recently = Pace { recent: vec![(Trigger::Disagreement, 17)], ..Default::default() };
+        assert_eq!(trigger(&base(TurnType::Continue, &[OffGoal, OnTrack]), &quiet, &split_recently), None);
+        assert_eq!(trigger(&both_off, &quiet, &split_recently), Some(Trigger::Drift));
         assert_eq!(trigger(&base(TurnType::ClaimsDone, &[MaybeOff]), &quiet, &recently), Some(Trigger::Completion));
         let a_while_ago = Pace { recent: vec![(Trigger::Drift, 16)], ..Default::default() };
         assert_eq!(trigger(&base(TurnType::Continue, &[MaybeOff]), &quiet, &a_while_ago), Some(Trigger::Drift));

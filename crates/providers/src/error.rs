@@ -124,9 +124,40 @@ fn retry_delay(header: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(header.trim().parse().ok()?).ok()
 }
 
+fn explanation(body: &Value) -> &str {
+    let error = &body["error"];
+    let detail = &body["detail"];
+    [&error["message"], error, &body["message"], detail, &detail[0]["msg"], &body["msg"], &body["error_msg"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default()
+}
+
+fn masked(word: &str, key: &str) -> bool {
+    let matching_start = word.chars().zip(key.chars()).take_while(|(a, b)| a == b).nth(2).is_some();
+    let matching_end = word.chars().rev().zip(key.chars().rev()).take_while(|(a, b)| a == b).nth(2).is_some();
+    (matching_start || matching_end) && ["***", "•••", "xxx", "XXX", "...", "…"].iter().any(|marker| word.contains(marker))
+}
+
 impl Provider {
     pub(crate) fn clean(&self, message: &str) -> String {
-        if self.key.is_empty() { truncate_chars(message, 300) } else { truncate_chars(&message.replace(&self.key, "***"), 300) }
+        let key = self.key.0.as_str();
+        if key.is_empty() {
+            return truncate_chars(message, 300);
+        }
+        let separator = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`');
+        let mut cleaned = String::new();
+        for part in message.replace(key, "***").split_inclusive(separator) {
+            let word = part.trim_end_matches(separator).trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+            if masked(word, key) {
+                cleaned.push_str("***");
+                cleaned.push_str(&part[word.len()..]);
+            } else {
+                cleaned.push_str(part);
+            }
+        }
+        truncate_chars(&cleaned, 300)
     }
 
     pub(crate) async fn rejection(&self, response: &mut HttpResponse, end: Instant) -> Rejection {
@@ -137,7 +168,7 @@ impl Provider {
         let json = serde_json::from_slice::<Value>(&bytes).ok();
         let error = json.as_ref().and_then(|v| v.get("error"));
         let message = match json.as_ref() {
-            Some(_) => self.clean(error.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or_default()),
+            Some(body) => self.clean(explanation(body)),
             None => self.clean(&String::from_utf8_lossy(&bytes)),
         };
         let retry_after = response.header("retry-after").and_then(retry_delay);

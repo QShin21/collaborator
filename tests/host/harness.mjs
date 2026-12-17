@@ -122,7 +122,7 @@ export function startAppServer(codex, home, logDir, tag) {
     const before = await list();
     const edits = before
       .filter((h) => h.trustStatus !== 'trusted' && h.trustStatus !== 'managed')
-      .map((h) => ({ keyPath: `hooks.state."${h.key}".trusted_hash`, value: h.currentHash, mergeStrategy: 'upsert' }));
+      .map((h) => ({ keyPath: `hooks.state.${JSON.stringify(h.key)}.trusted_hash`, value: h.currentHash, mergeStrategy: 'upsert' }));
     if (edits.length) await req('config/batchWrite', { edits, reloadUserConfig: true });
     return { before, after: await list() };
   };

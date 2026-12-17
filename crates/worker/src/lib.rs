@@ -52,6 +52,28 @@ const RETENTION_EVERY_MS: i64 = 60 * 60 * 1000;
 /// Conversations with an event this recently are looked at when the worker starts.
 const REVISIT_MS: i64 = 6 * 60 * 60 * 1000;
 
+/// Recover work left by the previous worker before accepting new requests.
+fn recover(paths: Paths, store: Store, parts: app::Parts) -> collab_storage::Result<(Arc<App>, watch::Receiver<bool>, Vec<String>)> {
+    let now = now_ms();
+    let abandoned = store.fail_unfinished_rounds(now)?;
+    let mut revisit = store.requeue_running_jobs(now)?;
+    let (app, shutdown) = App::with(paths, store, parts)?;
+    collab_platform::info!(
+        "worker {} started (pid {}); {abandoned} unfinished rounds closed, {} threads with queued requests",
+        collab_core::APP_VERSION,
+        std::process::id(),
+        revisit.len()
+    );
+
+    replay_pending(&app);
+    // Requests that were waiting when the last worker stopped, and conversations that may have
+    // moved on while none was running.
+    revisit.extend(app.store.threads_active_since(now - REVISIT_MS).unwrap_or_default().into_iter().take(8));
+    revisit.sort();
+    revisit.dedup();
+    Ok((app, shutdown, revisit))
+}
+
 /// Run until asked to stop.
 pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     let paths = options.paths;
@@ -67,24 +89,15 @@ pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     };
 
     let store = Store::open(&paths.db())?;
-    let now = now_ms();
-    let abandoned = store.fail_unfinished_rounds(now)?;
-    let requeued = store.requeue_running_jobs(now)?;
-    let (app, mut shutdown) = App::new(paths, store)?;
-    collab_platform::info!(
-        "worker {} started (pid {}); {abandoned} unfinished rounds closed, {} threads with queued requests",
-        collab_core::APP_VERSION,
-        std::process::id(),
-        requeued.len()
-    );
-
-    replay_pending(&app);
-    // Requests that were waiting when the last worker stopped, and conversations that may have
-    // moved on while none was running.
-    let mut revisit = requeued.clone();
-    revisit.extend(app.store.threads_active_since(now - REVISIT_MS).unwrap_or_default().into_iter().take(8));
-    revisit.sort();
-    revisit.dedup();
+    let parts = app::Parts::real(&paths);
+    let (app, mut shutdown, revisit) = recover(paths, store, parts)?;
+    // The program may have moved since it was registered.
+    if app.store.settings().is_ok_and(|settings| settings.setup_complete() && settings.autostart)
+        && let Some(exe) = home::worker_exe()
+        && let Err(e) = collab_platform::autostart::apply(&app.paths, true, &exe)
+    {
+        collab_platform::warn!("the start-at-sign-in setting could not be changed: {e}");
+    }
     for thread_id in &revisit {
         app.kick(thread_id);
     }
@@ -140,7 +153,9 @@ async fn stop_signal() {
 
 /// Take in the events that were queued while no worker was running.
 fn replay_pending(app: &App) {
-    let events = pending::drain(&app.paths.pending_dir(), now_ms());
+    let now = now_ms();
+    let mut events: Vec<_> = app.paths.pending_dirs().iter().flat_map(|dir| pending::drain(dir, now)).collect();
+    events.sort_by_key(|event| event.envelope.received_at_ms);
     if events.is_empty() {
         return;
     }
@@ -163,7 +178,7 @@ async fn housekeeping(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
         }
         // An event can be queued in the instant between a caller finding no worker and this
         // worker starting to listen; keep looking.
-        if pending::len(&app.paths.pending_dir()) > 0 {
+        if app.paths.pending_dirs().iter().any(|dir| pending::len(dir) > 0) {
             replay_pending(&app);
         }
         let now = now_ms();

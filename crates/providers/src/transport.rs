@@ -104,7 +104,14 @@ impl Transport for HttpClient {
                 _ => return Err(TransportError::Io("Unsupported method".into())),
             };
             for (name, value) in request.headers {
-                builder = builder.header(name, value);
+                if matches!(name.as_str(), "x-api-key" | "x-goog-api-key" | "authorization") {
+                    let secret = crate::ApiKey(value);
+                    let mut header = reqwest::header::HeaderValue::from_str(&secret.0).map_err(|_| TransportError::Io("Invalid header".into()))?;
+                    header.set_sensitive(true);
+                    builder = builder.header(name, header);
+                } else {
+                    builder = builder.header(name, value);
+                }
             }
             if let Some(body) = request.body {
                 builder = builder.body(body);

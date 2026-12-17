@@ -145,6 +145,9 @@ fn copy_programs(options: &InstallOptions) -> Result<(), String> {
 pub fn stop_worker(paths: &Paths) -> bool {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
     let client = Client::new(collab_platform::endpoint::ipc_endpoint(paths), "cli");
+    if crate::startup::endpoint_missing(&client) {
+        return true;
+    }
     runtime.block_on(async {
         let short = Duration::from_secs(2);
         match client.call("shutdown", json!({}), short).await {
@@ -225,7 +228,6 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     let _ = writeln!(out, "Collaborator 卸载\n");
     if options.purge {
         let _ = writeln!(out, "将要删除：程序文件、插件、随 Windows 登录启动的设置、已保存的 API 密钥、本机的评审记录和设置。删除后无法恢复。\n");
-        let _ = write!(out, "继续卸载并删除全部本机数据？[y/N] ");
     } else {
         let _ = writeln!(
             out,
@@ -233,10 +235,11 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
              将会保留：本机的评审记录和设置（{data_dir}）。\n\
              如果要连本机数据一起删除，请取消，改用：collaborator.exe uninstall --purge\n"
         );
-        let _ = write!(out, "继续卸载并保留本机数据？[Y/n] ");
     }
-    let _ = out.flush();
     if !options.assume_yes {
+        let prompt = if options.purge { "继续卸载并删除全部本机数据？[y/N] " } else { "继续卸载并保留本机数据？[Y/n] " };
+        let _ = write!(out, "{prompt}");
+        let _ = out.flush();
         let reply = answer().trim().to_ascii_lowercase();
         // Keeping data defaults to yes; deleting everything defaults to no.
         let confirmed = if options.purge { reply == "y" || reply == "yes" } else { reply.is_empty() || reply == "y" || reply == "yes" };
@@ -244,8 +247,6 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
             let _ = writeln!(out, "已取消，没有做任何改动。");
             return 1;
         }
-    } else {
-        let _ = writeln!(out);
     }
 
     let mut problems: Vec<String> = Vec::new();
@@ -254,7 +255,7 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     if !stop_worker(&options.paths) {
         problems.push("后台进程没有在规定时间内停止。".into());
     }
-    if let Err(e) = collab_platform::autostart::disable() {
+    if let Err(e) = collab_platform::autostart::apply(&options.paths, false, &options.program_dir) {
         problems.push(format!("取消随登录启动失败：{e}"));
     }
     let _ = writeln!(out, "完成");
@@ -264,7 +265,7 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     let recorded = record::read(&options.paths);
     let codex_path = options.codex.clone().or_else(|| recorded.as_ref().and_then(|r| r.codex_path.clone()));
     let codex_home = options.codex_home.clone().or_else(|| recorded.as_ref().and_then(|r| r.codex_home.clone()));
-    match codexcli::find(codex_path.as_deref(), codex_home.as_deref()).or_else(|| codexcli::find(None, codex_home.as_deref())) {
+    match codexcli::find_recorded(codex_path.as_deref(), codex_home.as_deref()) {
         Some(codex) => {
             let _ = codex.run(&["plugin", "remove", &format!("{PLUGIN_NAME}@{MARKET_NAME}")]);
             let _ = codex.run(&["plugin", "marketplace", "remove", MARKET_NAME]);
@@ -295,6 +296,8 @@ pub fn uninstall(options: &UninstallOptions, out: &mut dyn Write, answer: &mut d
     if let Err(e) = collab_platform::process::remove_dir_now_or_after_exit(&options.program_dir) {
         problems.push(format!("删除程序文件失败：{e}"));
     }
+    // The app, still running, may have started the worker again in the meantime.
+    let _ = collab_platform::autostart::apply(&options.paths, false, &options.program_dir);
     let _ = writeln!(out, "完成\n");
 
     if options.purge {
