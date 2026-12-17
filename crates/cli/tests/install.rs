@@ -7,8 +7,7 @@ use collab_platform::{
 };
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const FAKE: &str = r#"#!/bin/sh
@@ -42,14 +41,21 @@ struct Fixture {
     keys: FileStore,
 }
 
+/// Written by another process: a child that a parallel test starts at the wrong moment inherits
+/// our open files for an instant, and a program that is open for writing cannot be run.
+fn write_script(path: &Path, text: &str) {
+    let mut sh = Command::new("sh").args(["-c", r#"cat > "$0" && chmod 755 "$0""#]).arg(path).stdin(Stdio::piped()).spawn().unwrap();
+    sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+}
+
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::at(temp.path().join("data dir"));
         let programs = temp.path().join("program files");
         let codex = temp.path().join("fake-codex");
-        fs::write(&codex, FAKE.replace("VERSION", env!("CARGO_PKG_VERSION"))).unwrap();
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&codex, &FAKE.replace("VERSION", env!("CARGO_PKG_VERSION")));
         let keys = FileStore::new(paths.data_dir().join("dev-credentials.json"));
         Self { temp, paths, programs, codex, keys }
     }
@@ -231,7 +237,7 @@ fn yes_skips_both_questions_and_only_purge_deletes_local_data() {
 #[test]
 fn an_unrecognizable_plugin_listing_is_a_query_error() {
     let f = Fixture::new();
-    fs::write(&f.codex, "#!/bin/sh\necho '{\"installed\":false}'\n").unwrap();
+    write_script(&f.codex, "#!/bin/sh\necho '{\"installed\":false}'\n");
     let codex = collab_cli::codexcli::Codex { path: f.codex, version: "0.178.0".into(), home: Some(f.temp.path().into()) };
     assert_eq!(codex.plugin_status(), Err("插件列表的格式不对".into()));
 }
