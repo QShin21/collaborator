@@ -201,8 +201,17 @@ pub struct RelayText {
 /// The text attached for the assistant when the user sends their next message. `None` when there
 /// is nothing of substance: the direction is fine and no conclusion is waiting.
 pub fn relay(items: &Relay<'_>, lang: Lang, source: &str) -> Option<RelayText> {
+    compose_relay(items, lang, source, !items.verdict.is_ok())
+}
+
+/// An unread review conclusion is worth relaying even when the direction is fine.
+pub fn relay_review(items: &Relay<'_>, lang: Lang, source: &str) -> Option<RelayText> {
+    compose_relay(items, lang, source, true)
+}
+
+fn compose_relay(items: &Relay<'_>, lang: Lang, source: &str, include_direction: bool) -> Option<RelayText> {
     let mut remarks = Vec::new();
-    if !items.verdict.is_ok() {
+    if include_direction {
         let reason = field(items.reason, source);
         let words = verdict_words(items.verdict, lang);
         remarks.push(match (lang, reason.is_empty()) {

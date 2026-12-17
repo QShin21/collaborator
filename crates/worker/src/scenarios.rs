@@ -1883,3 +1883,114 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     assert_eq!(samples.0.len(), 76);
     samples.write();
 }
+
+use collab_supervision::model::{BoxFuture, Reply, Tier};
+use tokio::sync::Notify;
+
+impl Bench {
+    async fn update(&self, patch: Value) -> Value {
+        let answer = self.call("home.settings_update", json!({"args":{"patch":patch}})).await.unwrap();
+        self.app.settle().await;
+        answer
+    }
+
+    async fn connect(&self, entries: Value) -> Value {
+        let answer = self.call("settings.connections", json!({"supervisors": entries})).await.unwrap();
+        self.app.settle().await;
+        answer["settings"].clone()
+    }
+
+    fn calls(&self, kind: Kind) -> Vec<(u8, Tier)> {
+        self.models.requests(kind).into_iter().map(|(seat, tier, _)| (seat, tier)).collect()
+    }
+}
+
+fn steady() -> Scripted {
+    let mut models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up());
+    for seat in [1, 2] {
+        models = models.answer(seat, Kind::Quick, quick("continue", "on_track", "在做导入")).answer(
+            seat,
+            Kind::Review,
+            json!({"summary":"按目标推进","verdict":"on_track"}),
+        );
+    }
+    models.script(1, Kind::Synthesis, adopt_all("on_track", "进度符合要求"))
+}
+
+/// Hold one answer while the host or panel changes the conversation.
+struct Delayed {
+    models: Arc<Scripted>,
+    hold: Mutex<Option<Kind>>,
+    started: Notify,
+    release: Notify,
+}
+
+impl Models for Delayed {
+    fn ask(&self, seat: u8, tier: Tier, ask: Ask) -> BoxFuture<'_, Result<Reply, Failure>> {
+        Box::pin(async move {
+            let wait = lock(&self.hold).take_if(|kind| *kind == ask.kind).is_some();
+            let reply = self.models.ask(seat, tier, ask).await;
+            if wait {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            reply
+        })
+    }
+}
+
+impl Delayed {
+    async fn wait(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.started.notified()).await.expect("expected a model call");
+    }
+}
+
+impl Bench {
+    fn on_disk(config: Settings, models: Scripted) -> (Bench, Arc<Delayed>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::at(tmp.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths.db()).unwrap();
+        store.save_settings(&config).unwrap();
+        let delayed = Arc::new(Delayed { models: Arc::new(models), hold: Mutex::default(), started: Notify::new(), release: Notify::new() });
+        (Self::open(tmp, store, Arc::new(ScriptedHistory::default()), delayed.clone()), delayed)
+    }
+
+    fn open(tmp: tempfile::TempDir, store: Store, history: Arc<ScriptedHistory>, delayed: Arc<Delayed>) -> Bench {
+        let models = delayed.models.clone();
+        let parts = Parts { creds: Box::new(MemoryStore::default()), history: Box::new(history.clone()), models: Some(delayed) };
+        let (app, shutdown, revisit) = crate::recover(Paths::at(tmp.path()), store, parts).unwrap();
+        for id in revisit {
+            app.kick(&id);
+        }
+        Bench { app, history, models, _shutdown: shutdown, _tmp: tmp }
+    }
+
+    fn sent(&self) -> usize {
+        lock(&self.models.asked).len()
+    }
+
+    async fn restart(self, delayed: Arc<Delayed>) -> Bench {
+        self.app.settle().await;
+        let Bench { app, history, _tmp, .. } = self;
+        let paths = app.paths.clone();
+        let weak = Arc::downgrade(&app);
+        drop(app);
+        assert!(weak.upgrade().is_none());
+        let store = Store::open(&paths.db()).unwrap();
+        let bench = Self::open(_tmp, store, history, delayed);
+        bench.app.settle().await;
+        bench
+    }
+}
+
+mod credentials;
+mod events;
+mod gate;
+mod intensity;
+mod periodic;
+mod relay;
+mod replay;
+mod requests;
+mod scope;
+mod triggers;

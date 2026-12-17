@@ -314,6 +314,7 @@ pub(crate) fn connections(app: &App, params: &Value) -> Result<Value, RpcError> 
         serde_json::from_value(params.get("supervisors").cloned().unwrap_or(Value::Null)).map_err(|e| refuse(format!("连接设置的格式不对：{e}")))?;
     let before = app.store.settings().map_err(db)?;
     let mut settings = before.clone();
+    let saved: Vec<Seat> = entries.iter().filter(|entry| entry.kind.is_some()).map(|entry| entry.seat).collect();
     for entry in entries {
         if !(1..=2).contains(&entry.seat) {
             return Err(refuse("监督方只有 1 和 2"));
@@ -370,6 +371,27 @@ pub(crate) fn connections(app: &App, params: &Value) -> Result<Value, RpcError> 
         crate::app::lock(&app.providers).clear();
         revisit(app, &[]);
         app.touch();
+    }
+    // A key-only save leaves Settings unchanged. The window has already written the keys.
+    let eligible: Vec<Seat> = settings
+        .active_seats()
+        .iter()
+        .map(|s| s.seat)
+        .filter(|seat| saved.contains(&settings.connection_seat(*seat)) && has_key(app, &settings, *seat))
+        .collect();
+    if !eligible.is_empty() {
+        for row in app.store.latest_failed_checks().map_err(db)? {
+            let id = &row.thread_id;
+            let Some(thread) = app.store.thread(id).map_err(db)? else { continue };
+            if crate::sync::stored_scope(&settings, &thread) != crate::sync::Scope::Ready || thread.send_from_turn.is_none_or(|from| row.number < from) {
+                continue;
+            }
+            let calls = app.store.quick_calls_for_turn(id, row.number).map_err(db)?;
+            if calls.iter().any(|call| eligible.contains(&call.seat) && call.error.as_deref() == Some("auth")) {
+                app.store.set_turn_check(id, &row.turn_id, s::CHECK_NONE, None, None, None, row.goal_version, now_ms()).map_err(db)?;
+                app.kick(id);
+            }
+        }
     }
     Ok(json!({ "settings": settings_view(app, &settings) }))
 }
