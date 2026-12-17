@@ -120,6 +120,25 @@ async fn model_families_host_and_cache_limit() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn instructions_long_enough_to_be_stored_are_marked() {
+    for (chars, marked_blocks, expected) in [(500, 0, false), (501, 0, true), (501, 3, true), (501, 4, false)] {
+        let (provider, script) = client(Anthropic, CLAUDE, vec![good()]);
+        let mut req = request(MODEL);
+        req.system = "查".repeat(chars);
+        req.blocks = (0..5).map(|i| block("a", i < marked_blocks)).collect();
+        provider.chat(&req).await.unwrap();
+        let body = &script.requests()[0].body;
+        assert_eq!(body["system"][0].get("cache_control").cloned(), expected.then(|| json!({"type":"ephemeral"})), "{chars} {marked_blocks}");
+    }
+    let (provider, script) = client(Anthropic, CLAUDE, vec![bad("cache_control is not supported"), good()]);
+    let mut req = request(MODEL);
+    req.system = "查".repeat(501);
+    let answer = provider.chat(&req).await.unwrap();
+    assert_eq!(answer.downgrades, [D::CacheHints]);
+    assert!(!script.requests()[1].body.to_string().contains("cache_control"));
+}
+
 fn stop(reason: &str) -> Reply {
     sse(&[json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"input_tokens":20,"output_tokens":30}})])
 }

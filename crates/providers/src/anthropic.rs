@@ -23,6 +23,9 @@ pub(crate) fn legacy(model: &str) -> bool {
     )
 }
 
+/// Services do not store prompts of fewer than 512 tokens, and no text this short has more.
+const CACHEABLE_CHARS: usize = 500;
+
 pub(crate) fn payload(options: &Options<'_>) -> Payload {
     let model = options.model;
     let request = options.request;
@@ -51,6 +54,13 @@ pub(crate) fn payload(options: &Options<'_>) -> Payload {
     {
         body["output_config"]["format"] = json!({"type":"json_schema", "schema":output.schema});
         candidates.push(PromptOnly);
+    }
+    // The instructions are the same in every check of a kind, in every conversation. A request
+    // may carry four marks, and those on the conversation come first.
+    let room = request.blocks().filter(|(_, cache)| *cache).count() < 4;
+    if room && options.enabled(CacheHints) && options.system.chars().count() > CACHEABLE_CHARS {
+        body["system"][0]["cache_control"] = json!({"type":"ephemeral"});
+        candidates.push(CacheHints);
     }
     let mut content = Vec::new();
     for (text, cache) in request.blocks() {
