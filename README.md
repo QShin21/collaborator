@@ -21,8 +21,6 @@
 
 ## 安装
 
-> 0.5.0 的安装包还没有发布。在那之前，下面的命令会提示下载失败，可以先[从源码构建](#从源码构建)，再运行 `powershell -File install.ps1 -Package collaborator-windows-x64.zip`。
-
 从开始菜单打开 PowerShell（不要用 ChatGPT 里的终端），运行：
 
 ```powershell
