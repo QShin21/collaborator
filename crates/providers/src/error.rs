@@ -13,6 +13,9 @@ pub enum ProviderError {
     Auth(String),
     #[error("{0}")]
     Forbidden(String),
+    /// Turned away for where the request comes from, before the key is looked at.
+    #[error("{0}")]
+    Location(String),
     #[error("{0}")]
     Billing(String),
     #[error("{0}")]
@@ -45,6 +48,7 @@ impl ProviderError {
             Self::Config(_) => "config",
             Self::Auth(_) => "auth",
             Self::Forbidden(_) => "forbidden",
+            Self::Location(_) => "location",
             Self::Billing(_) => "billing",
             Self::NotFound(_) => "not_found",
             Self::RateLimited { .. } => "rate_limited",
@@ -69,6 +73,7 @@ impl ProviderError {
         let message = match self {
             Self::Auth(s)
             | Self::Forbidden(s)
+            | Self::Location(s)
             | Self::Billing(s)
             | Self::NotFound(s)
             | Self::Overloaded(s)
@@ -225,6 +230,10 @@ fn classify(status: u16, error: Option<&Value>, message: String, retry_after: Op
     let mut hint = None;
     let error = match status {
         300..=399 => WrongService(message),
+        // Anthropic's edge says "forbidden" (its API says "permission_error"), whatever the key.
+        403 if kind == "forbidden" && raw == "Request not allowed" => Location(message),
+        403 if code == "unsupported_country_region_territory" => Location(message),
+        400 if raw.starts_with("User location is not supported") => Location(message),
         401 => Auth(message),
         400 if invalid_key || matches!(code.as_str(), "invalid_api_key" | "incorrect_api_key") || raw.to_ascii_lowercase().contains("api key") => Auth(message),
         400 if blocked(kind, &code) => filtered(message),

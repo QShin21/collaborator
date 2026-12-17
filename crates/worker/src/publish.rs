@@ -13,8 +13,21 @@ use collab_supervision::deliver::{self, Line};
 use collab_supervision::render;
 
 /// Failures that mean a reviewer could not be reached, as opposed to one that answered badly.
-const UNREACHABLE: &[&str] =
-    &["auth", "forbidden", "billing", "not_found", "rate_limited", "overloaded", "server", "network", "timeout", "wrong_service", "no_key", "config"];
+const UNREACHABLE: &[&str] = &[
+    "auth",
+    "forbidden",
+    "location",
+    "billing",
+    "not_found",
+    "rate_limited",
+    "overloaded",
+    "server",
+    "network",
+    "timeout",
+    "wrong_service",
+    "no_key",
+    "config",
+];
 
 pub(crate) fn log_db<T>(what: &str, result: collab_storage::Result<T>) -> Option<T> {
     match result {

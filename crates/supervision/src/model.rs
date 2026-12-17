@@ -139,6 +139,7 @@ pub fn reason_for(code: &str) -> &'static str {
     match code {
         "auth" => "密钥无效",
         "forbidden" => "没有权限",
+        "location" => "当前网络被服务拒绝",
         "billing" => "余额不足",
         "not_found" => "模型不可用",
         "rate_limited" => "被限流",

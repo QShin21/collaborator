@@ -402,6 +402,7 @@ pub fn connection_reason(code: &str, detail: &str) -> String {
         "auth" => "密钥无效".to_string(),
         "config" => "地址格式不对。请填以 https:// 开头的完整地址（本机地址可以用 http://）".to_string(),
         "network" | "timeout" => "地址连不上（检查网络或代理）".to_string(),
+        "location" => "服务拒绝了来自当前网络的请求，这时还没有检查密钥。请确认这项服务支持你所在的地区，或换一家服务".to_string(),
         "wrong_service" => "这个地址不是所选的服务类型".to_string(),
         "no_key" => "没有保存密钥".to_string(),
         "not_configured" => "这个监督方还没有设置".to_string(),

@@ -135,3 +135,17 @@ async fn partially_masked_keys_lose_both_ends_but_keep_quotes_and_punctuation() 
     let provider = Provider::with_transport(conn, Script::new(vec![raw(401, text)])).unwrap();
     assert_eq!(provider.list_models(seconds(30)).await, Err(Auth(text.into())));
 }
+
+#[tokio::test(start_paused = true)]
+async fn being_turned_away_for_the_network_is_not_a_matter_of_the_key() {
+    for (kind, base, status, error) in [
+        (Anthropic, CLAUDE, 403, json!({"type":"forbidden","message":"Request not allowed"})),
+        (OpenAiCompatible, OPENAI, 403, json!({"code":"unsupported_country_region_territory","message":"area"})),
+        (Gemini, GOOGLE, 400, json!({"code":400,"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use."})),
+    ] {
+        let (provider, _) = client(kind, base, vec![raw(status, &json!({"error":error}).to_string())]);
+        assert_eq!(provider.list_models(seconds(30)).await.unwrap_err().code(), "location", "{kind:?}");
+    }
+    let (provider, _) = client(Anthropic, CLAUDE, vec![raw(403, r#"{"error":{"type":"permission_error","message":"workspace"}}"#)]);
+    assert_eq!(provider.list_models(seconds(30)).await.unwrap_err().code(), "forbidden");
+}

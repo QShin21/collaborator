@@ -73,6 +73,8 @@ irm https://github.com/QShin21/collaborator/releases/latest/download/install.ps1
 
 它会逐项检查安装、钩子、后台进程和监督方连接，并说明每个问题怎么处理。
 
+测试密钥时如果提示"服务拒绝了来自当前网络的请求"，换密钥没有用：服务按来源网络拒绝了请求，还没有看密钥。请先确认这项服务支持你所在的地区，或者换一家服务。
+
 ## 卸载
 
 ```powershell
