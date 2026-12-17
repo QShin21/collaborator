@@ -368,6 +368,38 @@ impl Conversation {
 }
 
 #[tokio::test]
+async fn restart_closes_abandoned_reviews_and_resumes_jobs_beyond_the_eight_most_recent_threads() {
+    let (bench, delay) = Bench::on_disk(settings(1), steady());
+    let store = &bench.app.store;
+    let now = now_ms();
+    for index in 0..10 {
+        let id = format!("recent-{index}");
+        store.touch_thread(&collab_storage::ThreadSeed { thread_id: &id, now_ms: now - index * 1000, ..Default::default() }).unwrap();
+        let mut talk = Talk::new(&bench, &id);
+        talk.turns.push(Turn { id: "turn-1".into(), status: TurnStatus::Completed, items: vec![user(&id), said("导入中")], ..Default::default() });
+        talk.publish();
+    }
+    // Only an explicit request should bring a conversation outside the startup limit back into scope.
+    let abandoned = store.add_round("recent-8", s::ROUND_KIND_REVIEW, "periodic", 1, 1, "", now).unwrap();
+    let requested = store.add_round("recent-9", s::ROUND_KIND_REVIEW, "manual", 1, 1, "", now).unwrap();
+    let job = store.add_job("recent-9", "convene", &json!({"round_id":requested}), now).unwrap();
+    assert_eq!(store.take_job("recent-9", now).unwrap().unwrap().id, job);
+
+    let bench = bench.restart(delay).await;
+    let store = &bench.app.store;
+    assert_eq!(store.round(abandoned).unwrap().unwrap().status, s::ROUND_FAILED);
+    assert_eq!(store.round(requested).unwrap().unwrap().status, s::ROUND_DONE);
+    assert!(!store.has_queued_jobs("recent-9", "convene").unwrap());
+    assert_eq!(bench.calls(Kind::Review), [(1, Tier::Strong)]);
+    assert!(bench.shown(Kind::Review)[0].contains("recent-9"));
+    assert!(bench.checks("recent-8").is_empty());
+    for index in (0..8).chain([9]) {
+        assert_eq!(bench.checks(&format!("recent-{index}")), [(1, s::CHECK_DONE.into(), None)]);
+    }
+    assert_eq!(bench.count(Kind::Quick), 9);
+}
+
+#[tokio::test]
 async fn replay_preserves_order_scope_and_cost_across_restarts_for_one_and_two_reviewers() {
     let started = Instant::now();
     for seats in [1, 2] {

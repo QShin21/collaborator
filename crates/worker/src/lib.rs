@@ -52,6 +52,28 @@ const RETENTION_EVERY_MS: i64 = 60 * 60 * 1000;
 /// Conversations with an event this recently are looked at when the worker starts.
 const REVISIT_MS: i64 = 6 * 60 * 60 * 1000;
 
+/// Recover work left by the previous worker before accepting new requests.
+fn recover(paths: Paths, store: Store, parts: app::Parts) -> collab_storage::Result<(Arc<App>, watch::Receiver<bool>, Vec<String>)> {
+    let now = now_ms();
+    let abandoned = store.fail_unfinished_rounds(now)?;
+    let mut revisit = store.requeue_running_jobs(now)?;
+    let (app, shutdown) = App::with(paths, store, parts)?;
+    collab_platform::info!(
+        "worker {} started (pid {}); {abandoned} unfinished rounds closed, {} threads with queued requests",
+        collab_core::APP_VERSION,
+        std::process::id(),
+        revisit.len()
+    );
+
+    replay_pending(&app);
+    // Requests that were waiting when the last worker stopped, and conversations that may have
+    // moved on while none was running.
+    revisit.extend(app.store.threads_active_since(now - REVISIT_MS).unwrap_or_default().into_iter().take(8));
+    revisit.sort();
+    revisit.dedup();
+    Ok((app, shutdown, revisit))
+}
+
 /// Run until asked to stop.
 pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     let paths = options.paths;
@@ -67,24 +89,8 @@ pub async fn run(options: Options) -> anyhow::Result<Outcome> {
     };
 
     let store = Store::open(&paths.db())?;
-    let now = now_ms();
-    let abandoned = store.fail_unfinished_rounds(now)?;
-    let requeued = store.requeue_running_jobs(now)?;
-    let (app, mut shutdown) = App::new(paths, store)?;
-    collab_platform::info!(
-        "worker {} started (pid {}); {abandoned} unfinished rounds closed, {} threads with queued requests",
-        collab_core::APP_VERSION,
-        std::process::id(),
-        requeued.len()
-    );
-
-    replay_pending(&app);
-    // Requests that were waiting when the last worker stopped, and conversations that may have
-    // moved on while none was running.
-    let mut revisit = requeued.clone();
-    revisit.extend(app.store.threads_active_since(now - REVISIT_MS).unwrap_or_default().into_iter().take(8));
-    revisit.sort();
-    revisit.dedup();
+    let parts = app::Parts::real(&paths);
+    let (app, mut shutdown, revisit) = recover(paths, store, parts)?;
     for thread_id in &revisit {
         app.kick(thread_id);
     }

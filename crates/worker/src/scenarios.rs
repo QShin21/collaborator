@@ -1959,7 +1959,10 @@ impl Bench {
     fn open(tmp: tempfile::TempDir, store: Store, history: Arc<ScriptedHistory>, delayed: Arc<Delayed>) -> Bench {
         let models = delayed.models.clone();
         let parts = Parts { creds: Box::new(MemoryStore::default()), history: Box::new(history.clone()), models: Some(delayed) };
-        let (app, shutdown) = App::with(Paths::at(tmp.path()), store, parts).unwrap();
+        let (app, shutdown, revisit) = crate::recover(Paths::at(tmp.path()), store, parts).unwrap();
+        for id in revisit {
+            app.kick(&id);
+        }
         Bench { app, history, models, _shutdown: shutdown, _tmp: tmp }
     }
 
@@ -1975,15 +1978,7 @@ impl Bench {
         drop(app);
         assert!(weak.upgrade().is_none());
         let store = Store::open(&paths.db()).unwrap();
-        store.fail_unfinished_rounds(now_ms()).unwrap();
-        let mut revisit = store.requeue_running_jobs(now_ms()).unwrap();
-        revisit.extend(store.threads_active_since(now_ms() - crate::REVISIT_MS).unwrap());
-        revisit.sort();
-        revisit.dedup();
         let bench = Self::open(_tmp, store, history, delayed);
-        for id in revisit {
-            bench.app.kick(&id);
-        }
         bench.app.settle().await;
         bench
     }
