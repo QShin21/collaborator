@@ -1,4 +1,4 @@
-import { el } from "../dom";
+import { applyButtonLockState, el } from "../dom";
 import type { ReviewDetailData } from "../types";
 import { buildReviewDetailViewModel, type ProposalSeatVM } from "./viewmodel";
 
@@ -9,7 +9,10 @@ export interface ReviewDetailPaneOptions {
   data: ReviewDetailData | undefined;
   openSubdetails: Set<string>;
   resynthError: string | null;
-  onResynthesize: (roundId: number, btn: HTMLButtonElement) => Promise<void>;
+  resynthLocked: boolean;
+  resynthBusy: boolean;
+  onResynthesize: (roundId: number) => Promise<void>;
+  onRetryLoad?: (roundId: number) => void;
 }
 
 function renderProposalDetails(roundId: number, prop: ProposalSeatVM, openSubdetails: Set<string>): HTMLElement {
@@ -17,7 +20,7 @@ function renderProposalDetails(roundId: number, prop: ProposalSeatVM, openSubdet
   const det = el(
     "details",
     { className: "sub-details" },
-    el("summary", { text: prop.name }),
+    el("summary", { text: prop.name, focusKey: `review:prop:${roundId}:${prop.seat}` }),
     prop.approach ? el("div", { text: prop.approach }) : null,
     prop.points.length > 0
       ? el(
@@ -77,7 +80,7 @@ function renderProposalDetails(roundId: number, prop: ProposalSeatVM, openSubdet
 }
 
 export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLElement {
-  const { roundId, loading, error, data, openSubdetails, resynthError, onResynthesize } = opts;
+  const { roundId, loading, error, data, openSubdetails, resynthError, resynthLocked, resynthBusy, onResynthesize, onRetryLoad } = opts;
   const pane = el("div", { className: "review-detail-pane" });
 
   if (loading) {
@@ -86,6 +89,21 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
   }
   if (error) {
     pane.appendChild(el("div", { className: "field-error", text: error }));
+    if (onRetryLoad) {
+      pane.appendChild(
+        el(
+          "div",
+          { className: "action-row" },
+          el("button", {
+            type: "button",
+            className: "link-btn",
+            text: "重试",
+            focusKey: `review:retry:${roundId}`,
+            onClick: () => onRetryLoad(roundId),
+          }),
+        ),
+      );
+    }
     return pane;
   }
   if (!data) {
@@ -161,8 +179,10 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
       type: "button",
       className: "btn btn-sm",
       text: "重新综合",
-      onClick: () => void onResynthesize(roundId, resynthBtn),
+      focusKey: `review:resynth:${roundId}`,
+      onClick: () => void onResynthesize(roundId),
     });
+    applyButtonLockState(resynthBtn, resynthLocked, resynthBusy);
     pane.appendChild(
       el(
         "div",
@@ -266,7 +286,7 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
       const det = el(
         "details",
         { className: "sub-details" },
-        el("summary", { text: orig.name }),
+        el("summary", { text: orig.name, focusKey: `review:orig:${roundId}:${orig.seat}` }),
         orig.summary ? el("div", { className: "detail-orig-summary", text: orig.summary }) : null,
         orig.claims.length > 0
           ? el(
@@ -310,7 +330,8 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
             )
           : null,
       );
-      det.open = openSubdetails.has(subKey) || d.sideBySide;
+      // Rework #22: originals default collapsed even on side_by_side, and respect user toggle across re-renders.
+      det.open = openSubdetails.has(subKey);
       det.addEventListener("toggle", () => {
         if (det.open) openSubdetails.add(subKey);
         else openSubdetails.delete(subKey);

@@ -1,10 +1,10 @@
 import {
+  applyButtonLockState,
   captureFocus,
   clearChildren,
   el,
   restoreFocus,
   scheduleClampCheck,
-  setButtonBusy,
   showConfirmModal,
   statusGlyph,
   verdictDot,
@@ -12,8 +12,10 @@ import {
 import { formatElapsed, seatName } from "../format";
 import { HomeView } from "../home/view";
 import type { HomeTab } from "../home/viewmodel";
-import type { ReviewDetailData, RoundSummary } from "../types";
+import { BusyLock, RenderScheduler, shouldClearAskDraft } from "../render-guard";
+import type { ReviewDetailData } from "../types";
 import type { PanelController, PanelControllerState } from "./controller";
+import { ReviewStore } from "./review-cache";
 import { renderReviewDetailPane } from "./review-detail";
 import {
   buildPanelViewModel,
@@ -28,10 +30,12 @@ import {
 } from "./viewmodel";
 
 export class PanelRenderer {
-  private readonly root: HTMLElement;
   private readonly panelHost: HTMLElement;
   private readonly overlayHost: HTMLElement;
   private readonly controller: PanelController;
+  private readonly scheduler: RenderScheduler;
+  private readonly busy = new BusyLock();
+  private readonly reviewStore = new ReviewStore();
 
   private lastState: PanelControllerState | null = null;
   private elapsedTimer: ReturnType<typeof setInterval> | null = null;
@@ -43,7 +47,6 @@ export class PanelRenderer {
   private conveneBannerTimer: ReturnType<typeof setTimeout> | null = null;
   private pauseBackfillChecked = false;
   private readonly actionErrors = new Map<string, string>();
-  private readonly busyKeys = new Set<string>();
 
   private expandedPendingId: number | null = null;
   private readonly decisionSelections = new Map<number, number>();
@@ -75,16 +78,8 @@ export class PanelRenderer {
   private readonly openPlanOriginals = new Set<string>();
   private readonly compareDetailCache = new Map<number, ReviewDetailData>();
   private readonly compareDetailLoading = new Set<number>();
-
-  private extraReviews: RoundSummary[] = [];
-  private extraReviewsMore: boolean | null = null;
-  private tempTopRound: RoundSummary | null = null;
-  private readonly openReviewIds = new Set<number>();
-  private readonly reviewDetailCache = new Map<number, ReviewDetailData>();
-  private readonly reviewDetailLoading = new Set<number>();
-  private readonly reviewDetailErrors = new Map<number, string>();
-  private readonly openReviewSubdetails = new Set<string>();
-  private pendingScrollToRoundId: number | null = null;
+  private readonly compareDetailErrors = new Map<number, string>();
+  private lastCompareRound: number | null = null;
 
   private askDraft = "";
   private lastRestoredAskRoundId: number | null = null;
@@ -92,20 +87,29 @@ export class PanelRenderer {
 
   private overlayOpen = false;
   private overlayView: HomeView | null = null;
-  private overlayReturnFocus: HTMLElement | null = null;
+  private overlayReturnFocusKey: string | null = null;
+  private overlaySavedScroll = 0;
 
   private readonly boundDocClick: (e: MouseEvent) => void;
   private readonly boundDocKeyDown: (e: KeyboardEvent) => void;
   private readonly boundVisibility: () => void;
+  private readonly boundCompStart: () => void;
+  private readonly boundCompEnd: () => void;
 
   constructor(root: HTMLElement, controller: PanelController) {
-    this.root = root;
     this.controller = controller;
     clearChildren(root);
     this.panelHost = el("div", { className: "panel-host" });
     this.overlayHost = el("div", { className: "panel-overlay", attrs: { hidden: "" } });
     root.appendChild(this.panelHost);
     root.appendChild(this.overlayHost);
+
+    this.scheduler = new RenderScheduler(() => this.renderNow());
+
+    this.boundCompStart = () => this.scheduler.beginComposition();
+    this.boundCompEnd = () => this.scheduler.endComposition();
+    this.panelHost.addEventListener("compositionstart", this.boundCompStart);
+    this.panelHost.addEventListener("compositionend", this.boundCompEnd);
 
     this.boundDocClick = (e: MouseEvent) => {
       if (!this.menuOpen) return;
@@ -117,6 +121,7 @@ export class PanelRenderer {
       }
     };
     this.boundDocKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         if (this.menuOpen) {
           e.preventDefault();
@@ -139,29 +144,61 @@ export class PanelRenderer {
 
   update(state: PanelControllerState): void {
     this.lastState = state;
+    const snap = state.snapshot;
 
     // Auto-dismiss manual convene notice once the new snapshot contains that round (7.2).
-    if (this.conveneBanner?.roundId && state.snapshot?.reviews?.items) {
-      if (state.snapshot.reviews.items.some((r) => r.id === this.conveneBanner?.roundId)) {
+    if (this.conveneBanner?.roundId && snap?.reviews?.items) {
+      if (snap.reviews.items.some((r) => r.id === this.conveneBanner?.roundId)) {
         this.clearConveneBanner();
       }
     }
 
-    // Re-fetch any currently expanded review detail whose status is still running (7.11).
-    if (state.phase === "ready" && state.snapshot && this.openReviewIds.size > 0) {
-      const items = state.snapshot.reviews?.items ?? [];
-      for (const roundId of this.openReviewIds) {
-        const row = items.find((r) => r.id === roundId);
-        const cached = this.reviewDetailCache.get(roundId);
-        const isRunning = row?.status === "running" || cached?.round?.status === "running";
-        if (isRunning && !this.reviewDetailLoading.has(roundId)) {
-          void this.fetchReviewDetail(roundId, true);
+    // Rework #9: discard any preview whose decision became stale or disappeared.
+    if (this.decisionPreviews.size > 0 && snap) {
+      const liveMap = new Map((snap.decisions ?? []).map((d) => [d.id, d]));
+      for (const id of [...this.decisionPreviews.keys()]) {
+        const d = liveMap.get(id);
+        if (!d || d.stale || (d.status !== "pending" && d.status !== "recorded")) {
+          this.decisionPreviews.delete(id);
         }
       }
     }
 
+    // Rework #8, #10, #15: sync review list & invalidate changed details.
+    if (state.phase === "ready" && snap) {
+      const reviewCount = typeof snap.reviews?.count === "number" ? snap.reviews.count : 0;
+      const reviewItems = Array.isArray(snap.reviews?.items) ? snap.reviews.items : [];
+      if (reviewCount === 0) {
+        this.compareDetailCache.clear();
+        this.compareDetailErrors.clear();
+        this.reworkPreviewCache.clear();
+      }
+      const toRefetch = this.reviewStore.syncWithSnapshot(reviewCount, reviewItems);
+      for (const roundId of toRefetch) {
+        this.compareDetailCache.delete(roundId);
+        void this.fetchReviewDetail(roundId);
+      }
+
+      // Rework #12: if a plan decision point is open and compare_round changed (or was invalidated), refetch compare detail.
+      const nextCompareRound = typeof snap.plans?.compare_round === "number" ? snap.plans.compare_round : null;
+      if (nextCompareRound !== this.lastCompareRound) {
+        this.lastCompareRound = nextCompareRound;
+        if (nextCompareRound !== null && this.openPlanPoints.size > 0 && !this.compareDetailCache.has(nextCompareRound)) {
+          void this.fetchCompareDetail(nextCompareRound);
+        }
+      } else if (
+        nextCompareRound !== null &&
+        this.openPlanPoints.size > 0 &&
+        !this.compareDetailCache.has(nextCompareRound) &&
+        !this.compareDetailLoading.has(nextCompareRound) &&
+        !this.compareDetailErrors.has(nextCompareRound)
+      ) {
+        void this.fetchCompareDetail(nextCompareRound);
+      }
+    }
+
     // Restore failed ask question into empty input once per round_id (7.12).
-    const ask = state.snapshot?.ask;
+    const ask = snap?.ask;
     if (
       ask &&
       ask.status === "failed" &&
@@ -175,17 +212,14 @@ export class PanelRenderer {
       this.lastRestoredAskRoundId = ask.round_id;
     }
 
-    // Reset extra review list if records were cleared.
-    if ((state.snapshot?.reviews?.count ?? 0) === 0 && this.extraReviews.length > 0) {
-      this.extraReviews = [];
-      this.extraReviewsMore = null;
-      this.tempTopRound = null;
-    }
-
     this.rerender();
   }
 
   rerender(): void {
+    this.scheduler.requestRender();
+  }
+
+  private renderNow(): void {
     if (!this.lastState) return;
     const state = this.lastState;
     const ctx = this.controller.bridge.getContext();
@@ -201,24 +235,27 @@ export class PanelRenderer {
       supportsDraft: this.controller.bridge.supportsDraft,
     });
 
-    const savedFocus = captureFocus(this.panelHost);
-    const savedScroll = document.scrollingElement ? document.scrollingElement.scrollTop : 0;
+    const savedFocus = this.overlayOpen ? null : captureFocus(this.panelHost);
+    const savedScroll = !this.overlayOpen && document.scrollingElement ? document.scrollingElement.scrollTop : 0;
 
     clearChildren(this.panelHost);
     this.panelHost.appendChild(this.renderViewModel(vm));
 
-    if (this.pendingScrollToRoundId !== null) {
-      const targetId = this.pendingScrollToRoundId;
-      this.pendingScrollToRoundId = null;
-      const targetRow = this.panelHost.querySelector<HTMLElement>(`[data-round-id="${targetId}"]`);
-      if (targetRow) {
-        targetRow.scrollIntoView({ block: "nearest", behavior: "auto" });
+    if (!this.overlayOpen) {
+      const targetId = this.reviewStore.getPendingScrollRoundId();
+      if (targetId !== null) {
+        const targetRow = this.panelHost.querySelector<HTMLElement>(`[data-round-id="${targetId}"]`);
+        if (targetRow) {
+          // Only clear pending scroll target once the target row actually exists in DOM (#11).
+          this.reviewStore.clearPendingScrollRoundId();
+          targetRow.scrollIntoView({ block: "nearest", behavior: "auto" });
+        }
+      } else if (document.scrollingElement) {
+        document.scrollingElement.scrollTop = savedScroll;
       }
-    } else if (document.scrollingElement) {
-      document.scrollingElement.scrollTop = savedScroll;
+      restoreFocus(this.panelHost, savedFocus, (fn) => this.scheduler.withProgrammaticFocus(fn));
     }
 
-    restoreFocus(this.panelHost, savedFocus);
     this.syncElapsedTimer();
   }
 
@@ -226,25 +263,32 @@ export class PanelRenderer {
     this.stopElapsedTimer();
     this.clearConveneBanner();
     this.closeOverlayInternal(false);
+    this.panelHost.removeEventListener("compositionstart", this.boundCompStart);
+    this.panelHost.removeEventListener("compositionend", this.boundCompEnd);
     document.removeEventListener("click", this.boundDocClick);
     document.removeEventListener("keydown", this.boundDocKeyDown);
     document.removeEventListener("visibilitychange", this.boundVisibility);
   }
 
-  // ---- Overlay (7.14) -----------------------------------------------------------------------
+  // ---- Overlay (7.14 & Rework #17) ----------------------------------------------------------
 
-  openOverlay(target: OverlayTarget): void {
+  openOverlay(target: OverlayTarget, returnFocusKey?: string | null): void {
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.overlayReturnFocusKey = returnFocusKey ?? active?.getAttribute("data-focus-key") ?? null;
+    this.overlaySavedScroll = document.scrollingElement ? document.scrollingElement.scrollTop : 0;
     this.menuOpen = false;
-    this.overlayReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.overlayOpen = true;
+
+    // Hide panel host completely so normal-flow overlay determines iframe height and Tab stays inside overlay (#17).
+    this.panelHost.setAttribute("hidden", "");
     this.overlayHost.removeAttribute("hidden");
-    this.panelHost.setAttribute("aria-hidden", "true");
     clearChildren(this.overlayHost);
 
     const backBtn = el("button", {
       type: "button",
       className: "overlay-back-btn",
       text: "‹ 返回",
+      focusKey: "overlay:back",
       onClick: () => this.closeOverlay(),
     });
     const header = el(
@@ -283,6 +327,9 @@ export class PanelRenderer {
       initialScrollTarget: scrollTarget,
     });
     void this.overlayView.start({ initialTab, scrollTarget });
+    if (document.scrollingElement) {
+      document.scrollingElement.scrollTop = 0;
+    }
     backBtn.focus();
   }
 
@@ -299,12 +346,21 @@ export class PanelRenderer {
     }
     clearChildren(this.overlayHost);
     this.overlayHost.setAttribute("hidden", "");
-    this.panelHost.removeAttribute("aria-hidden");
-    if (this.overlayReturnFocus && this.overlayReturnFocus.isConnected) {
-      this.overlayReturnFocus.focus();
+    this.panelHost.removeAttribute("hidden");
+
+    if (document.scrollingElement) {
+      document.scrollingElement.scrollTop = this.overlaySavedScroll;
     }
-    this.overlayReturnFocus = null;
+    if (this.overlayReturnFocusKey) {
+      const target = this.panelHost.querySelector<HTMLElement>(
+        `[data-focus-key="${CSS.escape(this.overlayReturnFocusKey)}"]`,
+      );
+      target?.focus({ preventScroll: true });
+    }
+    this.overlayReturnFocusKey = null;
+
     if (refresh) {
+      this.rerender();
       if (this.lastState?.phase === "ready") {
         this.controller.refreshNow();
       } else {
@@ -328,26 +384,31 @@ export class PanelRenderer {
       );
       if (vm.action) {
         const act = vm.action;
-        const btn = el("button", {
+        const lockGroup = `fullpage:${act.type}`;
+        const btn = this.lockedButton(lockGroup, "act", {
           type: "button",
           className: "btn btn-primary",
           text: act.label,
+          focusKey: "fullpage:action",
           onClick: async () => {
             if (act.type === "open_overlay") {
-              this.openOverlay(act.overlayTarget ?? "settings");
+              this.openOverlay(act.overlayTarget ?? "settings", "fullpage:action");
             } else if (act.type === "start_worker") {
-              await this.runBusy("start_worker", btn, () => this.controller.retryStartWorker());
+              await this.runLocked(lockGroup, "act", () => this.controller.retryStartWorker(), false);
             } else if (act.type === "supervise") {
               this.actionErrors.delete("supervise");
-              const res = await this.runBusy("supervise", btn, () =>
-                this.controller.withToken((token) => this.controller.api.supervise(token), { mutates: true }),
+              const res = await this.runLocked(
+                lockGroup,
+                "act",
+                () => this.controller.withToken((token) => this.controller.api.supervise(token), { mutates: true }),
+                true,
               );
               if (res && !res.ok) {
                 this.actionErrors.set("supervise", res.error.message);
                 this.rerender();
               }
             } else if (act.type === "reload") {
-              await this.runBusy("reload", btn, () => this.controller.reload());
+              await this.runLocked(lockGroup, "act", () => this.controller.reload(), false);
             }
           },
         });
@@ -367,7 +428,7 @@ export class PanelRenderer {
     const panel = el("div", { className: "panel-root" });
 
     // Yellow banners (7.2)
-    for (const banner of vm.banners) {
+    vm.banners.forEach((banner, idx) => {
       panel.appendChild(
         el(
           "div",
@@ -377,33 +438,23 @@ export class PanelRenderer {
             type: "button",
             className: "btn btn-sm banner-action-btn",
             text: banner.actionLabel,
-            onClick: () => this.openOverlay(banner.overlayTarget),
+            focusKey: `banner:${idx}`,
+            onClick: () => this.openOverlay(banner.overlayTarget, `banner:${idx}`),
           }),
         ),
       );
-    }
+    });
 
-    // Top 3 lines + notices (7.2)
     panel.appendChild(this.renderTop(vm));
+    if (vm.pauseBar) panel.appendChild(this.renderPauseBar(vm.pauseBar.note));
+    if (vm.decisions.visible) panel.appendChild(this.renderDecisions(vm));
 
-    // Pause bar (7.1)
-    if (vm.pauseBar) {
-      panel.appendChild(this.renderPauseBar(vm.pauseBar.note));
-    }
-
-    // Decisions (7.3)
-    if (vm.decisions.visible) {
-      panel.appendChild(this.renderDecisions(vm));
-    }
-
-    // 5 fixed sections (7.4 - 7.8)
     panel.appendChild(this.renderGoal(vm));
     panel.appendChild(this.renderProgress(vm));
     panel.appendChild(this.renderActivity(vm));
     panel.appendChild(this.renderDirection(vm));
     panel.appendChild(this.renderAdvice(vm));
 
-    // 4 collapsible sections (7.9 - 7.13)
     panel.appendChild(this.renderPlans(vm));
     panel.appendChild(this.renderReviews(vm));
     panel.appendChild(this.renderAsk(vm));
@@ -462,6 +513,7 @@ export class PanelRenderer {
         type: "button",
         className: "link-btn clamp-toggle",
         text: this.reasonExpanded ? "收起" : "展开",
+        focusKey: "top:reason-toggle",
         onClick: () => {
           this.reasonExpanded = !this.reasonExpanded;
           this.rerender();
@@ -512,16 +564,21 @@ export class PanelRenderer {
       if (notice.canRetryCheck || notice.canOpenDiagnostics) {
         const actions = el("div", { className: "action-row" });
         if (notice.canRetryCheck) {
-          const retryBtn = el("button", {
+          const retryBtn = this.lockedButton("recheck", "retry", {
             type: "button",
             className: "btn btn-sm",
             text: "重试检查",
+            focusKey: `notice:recheck:${notice.kind}`,
             onClick: async () => {
               this.actionErrors.delete("recheck");
-              const res = await this.runBusy("recheck", retryBtn, () =>
-                this.controller.withToken((token) => this.controller.api.convene(token, { what: "recheck" }), {
-                  mutates: true,
-                }),
+              const res = await this.runLocked(
+                "recheck",
+                "retry",
+                () =>
+                  this.controller.withToken((token) => this.controller.api.convene(token, { what: "recheck" }), {
+                    mutates: true,
+                  }),
+                true,
               );
               if (res && !res.ok) {
                 this.actionErrors.set("recheck", res.error.message);
@@ -532,12 +589,14 @@ export class PanelRenderer {
           actions.appendChild(retryBtn);
         }
         if (notice.canOpenDiagnostics) {
+          const diagKey = `notice:diag:${notice.kind}`;
           actions.appendChild(
             el("button", {
               type: "button",
               className: "btn btn-sm",
               text: "打开诊断",
-              onClick: () => this.openOverlay("diagnostics"),
+              focusKey: diagKey,
+              onClick: () => this.openOverlay("diagnostics", diagKey),
             }),
           );
         }
@@ -566,7 +625,7 @@ export class PanelRenderer {
       ariaLabel: "更多操作",
       ariaHaspopup: "menu",
       ariaExpanded: String(this.menuOpen),
-      attrs: { "data-focus-key": "top:menu-btn" },
+      focusKey: "top:menu-btn",
       onClick: (e) => {
         e.stopPropagation();
         this.menuOpen = !this.menuOpen;
@@ -588,16 +647,28 @@ export class PanelRenderer {
     const wrap = el("div", { className: "menu-wrap" }, triggerBtn);
     if (!this.menuOpen) return wrap;
 
-    const menuItems: Array<{ label: string; danger?: boolean; action: () => void | Promise<void> }> = [
+    const menuItems: Array<{
+      key: string;
+      lockGroup?: string;
+      label: string;
+      danger?: boolean;
+      action: () => void | Promise<void>;
+    }> = [
       {
+        key: "menu:convene",
+        lockGroup: "menu:convene",
         label: "立即评审",
         action: async () => {
           this.menuOpen = false;
           this.actionErrors.delete("menu");
           this.rerender();
-          const res = await this.controller.withToken((token) => this.controller.api.convene(token, {}), {
-            mutates: true,
-          });
+          const res = await this.runLocked(
+            "menu:convene",
+            "convene",
+            () => this.controller.withToken((token) => this.controller.api.convene(token, {}), { mutates: true }),
+            true,
+          );
+          if (!res) return;
           if (res.ok) {
             this.showConveneBanner(
               res.message || "评审已开始。你可以继续聊天，结果会显示在这里。",
@@ -610,48 +681,63 @@ export class PanelRenderer {
         },
       },
       {
+        key: "menu:pause",
+        lockGroup: "menu:pause",
         label: paused ? "恢复监督" : "暂停这条对话的监督",
         action: async () => {
           this.menuOpen = false;
           this.actionErrors.delete("menu");
           this.rerender();
-          const res = await this.controller.withToken(
-            (token) => this.controller.api.pause(token, !paused, false),
-            { mutates: true },
+          const res = await this.runLocked(
+            "menu:pause",
+            "pause",
+            () =>
+              this.controller.withToken((token) => this.controller.api.pause(token, !paused, false), {
+                mutates: true,
+              }),
+            true,
           );
-          if (!res.ok) {
+          if (res && !res.ok) {
             this.actionErrors.set("menu", res.error.message);
             this.rerender();
           }
         },
       },
       {
+        key: "menu:settings",
         label: "打开设置",
         action: () => {
           this.menuOpen = false;
-          this.openOverlay("settings");
+          this.openOverlay("settings", "top:menu-btn");
         },
       },
       {
+        key: "menu:clear",
+        lockGroup: "menu:clear",
         label: "清除这条对话的记录",
         danger: true,
         action: async () => {
           this.menuOpen = false;
           this.rerender();
+          const anchorTrigger = this.panelHost.querySelector<HTMLElement>('[data-focus-key="top:menu-btn"]');
           const res = await showConfirmModal({
             message:
               "将删除这条对话的评审记录、任务状态和已记录的决定，删除后无法恢复。对话本身不受影响，监督照常继续。",
             confirmLabel: "确认清除",
             cancelLabel: "取消",
             danger: true,
+            triggerEl: anchorTrigger,
+            returnFocusKey: "top:menu-btn",
           });
           if (!res.confirmed) return;
           this.actionErrors.delete("menu");
-          const clearRes = await this.controller.withToken(
-            (token) => this.controller.api.clearData("thread", token),
-            { mutates: true },
+          const clearRes = await this.runLocked(
+            "menu:clear",
+            "clear",
+            () => this.controller.withToken((token) => this.controller.api.clearData("thread", token), { mutates: true }),
+            true,
           );
-          if (!clearRes.ok) {
+          if (clearRes && !clearRes.ok) {
             this.actionErrors.set("menu", clearRes.error.message);
             this.rerender();
           }
@@ -666,6 +752,8 @@ export class PanelRenderer {
         role: "menuitem",
         className: item.danger ? "menu-item is-danger" : "menu-item",
         text: item.label,
+        focusKey: item.key,
+        disabled: item.lockGroup ? this.busy.isLocked(item.lockGroup) : false,
         onClick: (e) => {
           e.stopPropagation();
           void item.action();
@@ -697,16 +785,21 @@ export class PanelRenderer {
   }
 
   private renderPauseBar(note: string): HTMLElement {
-    const resumeBtn = el("button", {
+    const resumeBtn = this.lockedButton("pause-resume", "resume", {
       type: "button",
       className: "btn btn-primary btn-sm",
       text: "恢复监督",
+      focusKey: "pause:resume",
       onClick: async () => {
         this.actionErrors.delete("pause");
-        const res = await this.runBusy("pause-resume", resumeBtn, () =>
-          this.controller.withToken((token) => this.controller.api.pause(token, false, this.pauseBackfillChecked), {
-            mutates: true,
-          }),
+        const res = await this.runLocked(
+          "pause-resume",
+          "resume",
+          () =>
+            this.controller.withToken((token) => this.controller.api.pause(token, false, this.pauseBackfillChecked), {
+              mutates: true,
+            }),
+          true,
         );
         if (res && !res.ok) {
           this.actionErrors.set("pause", res.error.message);
@@ -717,7 +810,7 @@ export class PanelRenderer {
     const checkbox = el("input", {
       type: "checkbox",
       checked: this.pauseBackfillChecked,
-      attrs: { "data-focus-key": "pause:backfill" },
+      focusKey: "pause:backfill",
       onChange: () => {
         this.pauseBackfillChecked = checkbox.checked;
       },
@@ -774,7 +867,7 @@ export class PanelRenderer {
           type: "button",
           className: "decision-collapsed-btn",
           ariaExpanded: "false",
-          attrs: { "data-focus-key": `dec:expand:${card.id}` },
+          focusKey: `dec:expand:${card.id}`,
           onClick: () => {
             this.expandedPendingId = card.id;
             this.rerender();
@@ -785,11 +878,17 @@ export class PanelRenderer {
       );
     }
 
-    const preview = this.decisionPreviews.get(card.id);
-    if (preview && card.kind !== "goal_change") {
-      return this.renderDecisionPreviewCard(card, preview.choice, preview.text);
+    // Rework #9: stale check happens BEFORE preview rendering and drops any cached preview.
+    if (card.stale) {
+      this.decisionPreviews.delete(card.id);
+    } else {
+      const preview = this.decisionPreviews.get(card.id);
+      if (preview && card.kind !== "goal_change") {
+        return this.renderDecisionPreviewCard(card, preview.choice, preview.text);
+      }
     }
 
+    const lockGroup = `decision:${card.id}`;
     const selected = this.decisionSelections.has(card.id)
       ? (this.decisionSelections.get(card.id) ?? null)
       : card.recommended;
@@ -801,8 +900,8 @@ export class PanelRenderer {
         name: `decision-${card.id}`,
         value: String(opt.index),
         checked: selected === opt.index,
-        disabled: card.stale,
-        attrs: { "data-focus-key": `dec:opt:${card.id}:${opt.index}` },
+        disabled: card.stale || this.busy.isLocked(lockGroup),
+        focusKey: `dec:opt:${card.id}:${opt.index}`,
         onChange: () => {
           this.decisionSelections.set(card.id, opt.index);
           this.rerender();
@@ -830,30 +929,39 @@ export class PanelRenderer {
 
     const actions = el("div", { className: "decision-actions" });
     if (!card.stale) {
-      const chooseBtn = el("button", {
+      const chooseBtn = this.lockedButton(lockGroup, "choose", {
         type: "button",
         className: "btn btn-primary btn-sm",
         text: "选定",
+        focusKey: `dec:choose:${card.id}`,
         disabled: selected === null || selected === undefined,
         onClick: async () => {
           if (selected === null || selected === undefined) return;
           this.actionErrors.delete(`dec:${card.id}`);
           if (card.kind === "goal_change") {
-            const res = await this.runBusy(`dec:${card.id}`, chooseBtn, () =>
-              this.controller.withToken(
-                (token) => this.controller.api.decide(token, { id: card.id, how: "record", choice: selected }),
-                { mutates: true },
-              ),
+            const res = await this.runLocked(
+              lockGroup,
+              "choose",
+              () =>
+                this.controller.withToken(
+                  (token) => this.controller.api.decide(token, { id: card.id, how: "record", choice: selected }),
+                  { mutates: true },
+                ),
+              true,
             );
             if (res && !res.ok) {
               this.actionErrors.set(`dec:${card.id}`, res.error.message);
               this.rerender();
             }
           } else {
-            const res = await this.runBusy(`dec-preview:${card.id}`, chooseBtn, () =>
-              this.controller.withToken((token) =>
-                this.controller.api.decide(token, { id: card.id, how: "preview", choice: selected }),
-              ),
+            const res = await this.runLocked(
+              lockGroup,
+              "choose",
+              () =>
+                this.controller.withToken((token) =>
+                  this.controller.api.decide(token, { id: card.id, how: "preview", choice: selected }),
+                ),
+              false,
             );
             if (res && res.ok) {
               this.decisionPreviews.set(card.id, { choice: selected, text: res.text ?? "" });
@@ -875,21 +983,27 @@ export class PanelRenderer {
           type: "button",
           className: "link-btn",
           text: card.viewOriginalsLabel,
+          focusKey: `dec:orig:${card.id}`,
           onClick: () => void this.openReviewDetail(card.roundId!),
         }),
       );
     }
     if (!card.stale && card.kind !== "goal_change") {
-      const selfBtn = el("button", {
+      const selfBtn = this.lockedButton(lockGroup, "self", {
         type: "button",
         className: "link-btn",
         text: "这件事我自己处理",
+        focusKey: `dec:self:${card.id}`,
         onClick: async () => {
           this.actionErrors.delete(`dec:${card.id}`);
-          const res = await this.runBusy(`dec-self:${card.id}`, selfBtn, () =>
-            this.controller.withToken((token) => this.controller.api.decide(token, { id: card.id, how: "self" }), {
-              mutates: true,
-            }),
+          const res = await this.runLocked(
+            lockGroup,
+            "self",
+            () =>
+              this.controller.withToken((token) => this.controller.api.decide(token, { id: card.id, how: "self" }), {
+                mutates: true,
+              }),
+            true,
           );
           if (res && !res.ok) {
             this.actionErrors.set(`dec:${card.id}`, res.error.message);
@@ -921,17 +1035,24 @@ export class PanelRenderer {
   }
 
   private renderDecisionPreviewCard(card: DecisionCardVM, choice: number, text: string): HTMLElement {
+    const lockGroup = `decision:${card.id}`;
     const supportsDraft = this.controller.bridge.supportsDraft;
-    const sendBtn = el("button", {
+
+    const sendBtn = this.lockedButton(lockGroup, "send", {
       type: "button",
       className: "btn btn-primary btn-sm",
       text: "立即发给 GPT",
+      focusKey: `dec:send:${card.id}`,
       onClick: async () => {
         this.actionErrors.delete(`dec:${card.id}`);
-        const outcome = await this.runBusy(`dec-send:${card.id}`, sendBtn, () =>
-          this.controller.sendAndCommit(text, true, (token) =>
-            this.controller.api.decide(token, { id: card.id, how: "send", choice }),
-          ),
+        const outcome = await this.runLocked(
+          lockGroup,
+          "send",
+          () =>
+            this.controller.sendAndCommit(text, true, (token) =>
+              this.controller.api.decide(token, { id: card.id, how: "send", choice }),
+            ),
+          true,
         );
         if (!outcome) return;
         if (outcome.ok) {
@@ -945,16 +1066,21 @@ export class PanelRenderer {
     });
 
     const draftBtn = supportsDraft
-      ? el("button", {
+      ? this.lockedButton(lockGroup, "draft", {
           type: "button",
           className: "btn btn-sm",
           text: "加入草稿",
+          focusKey: `dec:draft:${card.id}`,
           onClick: async () => {
             this.actionErrors.delete(`dec:${card.id}`);
-            const outcome = await this.runBusy(`dec-draft:${card.id}`, draftBtn!, () =>
-              this.controller.sendAndCommit(text, false, (token) =>
-                this.controller.api.decide(token, { id: card.id, how: "draft", choice }),
-              ),
+            const outcome = await this.runLocked(
+              lockGroup,
+              "draft",
+              () =>
+                this.controller.sendAndCommit(text, false, (token) =>
+                  this.controller.api.decide(token, { id: card.id, how: "draft", choice }),
+                ),
+              true,
             );
             if (!outcome) return;
             if (outcome.ok) {
@@ -968,17 +1094,22 @@ export class PanelRenderer {
         })
       : null;
 
-    const recordBtn = el("button", {
+    const recordBtn = this.lockedButton(lockGroup, "record", {
       type: "button",
       className: "btn btn-sm",
       text: "仅记录，不自动发送",
+      focusKey: `dec:record:${card.id}`,
       onClick: async () => {
         this.actionErrors.delete(`dec:${card.id}`);
-        const res = await this.runBusy(`dec-record:${card.id}`, recordBtn, () =>
-          this.controller.withToken(
-            (token) => this.controller.api.decide(token, { id: card.id, how: "record", choice }),
-            { mutates: true },
-          ),
+        const res = await this.runLocked(
+          lockGroup,
+          "record",
+          () =>
+            this.controller.withToken(
+              (token) => this.controller.api.decide(token, { id: card.id, how: "record", choice }),
+              { mutates: true },
+            ),
+          true,
         );
         if (!res) return;
         if (res.ok) {
@@ -991,10 +1122,11 @@ export class PanelRenderer {
       },
     });
 
-    const backLink = el("button", {
+    const backLink = this.lockedButton(lockGroup, "back", {
       type: "button",
       className: "link-btn",
       text: "返回",
+      focusKey: `dec:back:${card.id}`,
       onClick: () => {
         this.decisionPreviews.delete(card.id);
         this.actionErrors.delete(`dec:${card.id}`);
@@ -1014,11 +1146,16 @@ export class PanelRenderer {
   }
 
   private renderDecidedDecision(card: DecisionCardVM): HTMLElement {
-    const preview = this.decisionPreviews.get(card.id);
-    if (preview && card.canSendRecorded) {
-      return this.renderDecisionPreviewCard(card, preview.choice, preview.text);
+    if (card.stale) {
+      this.decisionPreviews.delete(card.id);
+    } else {
+      const preview = this.decisionPreviews.get(card.id);
+      if (preview && card.canSendRecorded) {
+        return this.renderDecisionPreviewCard(card, preview.choice, preview.text);
+      }
     }
 
+    const lockGroup = `decision:${card.id}`;
     const isExpanded = this.expandedDecidedIds.has(card.id);
     const wrap = el("div", { className: "decision-decided-wrap" });
 
@@ -1026,7 +1163,7 @@ export class PanelRenderer {
       type: "button",
       className: card.followWarning ? "decision-decided-row is-warn" : "decision-decided-row",
       ariaExpanded: String(isExpanded),
-      attrs: { "data-focus-key": `dec:decided:${card.id}` },
+      focusKey: `dec:decided:${card.id}`,
       onClick: () => {
         if (isExpanded) this.expandedDecidedIds.delete(card.id);
         else this.expandedDecidedIds.add(card.id);
@@ -1039,20 +1176,25 @@ export class PanelRenderer {
     }
 
     const rowContainer = el("div", { className: "decision-decided-head" }, summaryBtn);
-    if (card.canSendRecorded || card.canReopenRecorded) {
+    if (!card.stale && (card.canSendRecorded || card.canReopenRecorded)) {
       const links = el("div", { className: "inline-links" });
       if (card.canSendRecorded) {
-        const sendLink = el("button", {
+        const sendLink = this.lockedButton(lockGroup, "resend", {
           type: "button",
           className: "link-btn",
           text: "发送",
+          focusKey: `dec:resend:${card.id}`,
           onClick: async () => {
             this.actionErrors.delete(`dec:${card.id}`);
             const choice = card.chosen ?? 0;
-            const res = await this.runBusy(`dec-resend:${card.id}`, sendLink, () =>
-              this.controller.withToken((token) =>
-                this.controller.api.decide(token, { id: card.id, how: "preview", choice }),
-              ),
+            const res = await this.runLocked(
+              lockGroup,
+              "resend",
+              () =>
+                this.controller.withToken((token) =>
+                  this.controller.api.decide(token, { id: card.id, how: "preview", choice }),
+                ),
+              false,
             );
             if (res && res.ok) {
               this.decisionPreviews.set(card.id, { choice, text: res.text ?? "" });
@@ -1066,16 +1208,21 @@ export class PanelRenderer {
         links.appendChild(sendLink);
       }
       if (card.canReopenRecorded) {
-        const reopenLink = el("button", {
+        const reopenLink = this.lockedButton(lockGroup, "reopen", {
           type: "button",
           className: "link-btn",
           text: "修改决定",
+          focusKey: `dec:reopen:${card.id}`,
           onClick: async () => {
             this.actionErrors.delete(`dec:${card.id}`);
-            const res = await this.runBusy(`dec-reopen:${card.id}`, reopenLink, () =>
-              this.controller.withToken((token) => this.controller.api.decide(token, { id: card.id, how: "reopen" }), {
-                mutates: true,
-              }),
+            const res = await this.runLocked(
+              lockGroup,
+              "reopen",
+              () =>
+                this.controller.withToken((token) => this.controller.api.decide(token, { id: card.id, how: "reopen" }), {
+                  mutates: true,
+                }),
+              true,
             );
             if (res && !res.ok) {
               this.actionErrors.set(`dec:${card.id}`, res.error.message);
@@ -1127,6 +1274,7 @@ export class PanelRenderer {
             type: "button",
             className: "link-btn",
             text: "改",
+            focusKey: "goal:edit-btn",
             onClick: () => {
               this.goalEditing = true;
               this.actionErrors.delete("goal_edit");
@@ -1149,7 +1297,7 @@ export class PanelRenderer {
         className: "textarea-input",
         rows: 2,
         value: this.goalDraft.text,
-        attrs: { "data-focus-key": "goal:edit-text" },
+        focusKey: "goal:edit-text",
         onInput: () => {
           this.goalDraft.text = textInput.value;
         },
@@ -1158,7 +1306,7 @@ export class PanelRenderer {
         className: "textarea-input",
         rows: 2,
         value: this.goalDraft.constraints,
-        attrs: { "data-focus-key": "goal:edit-constraints" },
+        focusKey: "goal:edit-constraints",
         onInput: () => {
           this.goalDraft.constraints = consInput.value;
         },
@@ -1167,16 +1315,17 @@ export class PanelRenderer {
         className: "textarea-input",
         rows: 3,
         value: this.goalDraft.acceptance,
-        attrs: { "data-focus-key": "goal:edit-acceptance" },
+        focusKey: "goal:edit-acceptance",
         onInput: () => {
           this.goalDraft.acceptance = accInput.value;
         },
       });
 
-      const saveBtn = el("button", {
+      const saveBtn = this.lockedButton("goal-edit", "save", {
         type: "button",
         className: "btn btn-primary btn-sm",
         text: "保存",
+        focusKey: "goal:save",
         onClick: async () => {
           this.actionErrors.delete("goal_edit");
           const splitLines = (raw: string): string[] =>
@@ -1184,16 +1333,20 @@ export class PanelRenderer {
               .split(/\r?\n/)
               .map((line) => line.trim())
               .filter((line) => line.length > 0);
-          const res = await this.runBusy("goal-save", saveBtn, () =>
-            this.controller.withToken(
-              (token) =>
-                this.controller.api.editGoal(token, {
-                  goal: this.goalDraft.text.trim(),
-                  constraints: splitLines(this.goalDraft.constraints),
-                  acceptance: splitLines(this.goalDraft.acceptance),
-                }),
-              { mutates: true },
-            ),
+          const res = await this.runLocked(
+            "goal-edit",
+            "save",
+            () =>
+              this.controller.withToken(
+                (token) =>
+                  this.controller.api.editGoal(token, {
+                    goal: this.goalDraft.text.trim(),
+                    constraints: splitLines(this.goalDraft.constraints),
+                    acceptance: splitLines(this.goalDraft.acceptance),
+                  }),
+                { mutates: true },
+              ),
+            true,
           );
           if (!res) return;
           if (res.ok) {
@@ -1206,10 +1359,11 @@ export class PanelRenderer {
         },
       });
 
-      const cancelBtn = el("button", {
+      const cancelBtn = this.lockedButton("goal-edit", "cancel", {
         type: "button",
         className: "btn btn-sm",
         text: "取消",
+        focusKey: "goal:cancel",
         onClick: () => {
           this.goalEditing = false;
           this.actionErrors.delete("goal_edit");
@@ -1251,12 +1405,12 @@ export class PanelRenderer {
       return section;
     }
 
-    // Goal text (max 3 lines with expand)
     const goalTextEl = el("div", { className: "goal-text", text: g.text });
     const goalToggle = el("button", {
       type: "button",
       className: "link-btn clamp-toggle",
       text: this.goalExpanded ? "收起" : "展开",
+      focusKey: "goal:toggle",
       onClick: () => {
         this.goalExpanded = !this.goalExpanded;
         this.rerender();
@@ -1273,7 +1427,6 @@ export class PanelRenderer {
       ),
     );
 
-    // Constraints
     if (g.constraints.length > 0) {
       const visible = this.constraintsExpanded ? g.constraints : g.constraints.slice(0, 3);
       const line = el("div", { className: "goal-meta-line" }, el("span", { className: "meta-prefix", text: "约束：" }));
@@ -1291,6 +1444,7 @@ export class PanelRenderer {
             type: "button",
             className: "link-btn",
             text: `还有 ${g.constraintsOverflowCount} 条`,
+            focusKey: "goal:cons-more",
             onClick: () => {
               this.constraintsExpanded = true;
               this.rerender();
@@ -1301,13 +1455,12 @@ export class PanelRenderer {
       section.appendChild(line);
     }
 
-    // Acceptance
     if (g.acceptance.length > 0) {
       const listToShow = this.acceptanceExpanded ? g.acceptance : g.acceptanceCollapsedList;
       const accWrap = el("div", { className: "goal-acceptance" });
       accWrap.appendChild(el("span", { className: "meta-prefix", text: "验收：" }));
       const accList = el("div", { className: "acceptance-list" });
-      for (const item of listToShow) {
+      listToShow.forEach((item, idx) => {
         const key = `${item.id}:${item.text}`;
         const hasEvidence = item.evidence.length > 0;
         const isEvidenceOpen = this.acceptanceEvidenceOpen.has(key);
@@ -1321,6 +1474,7 @@ export class PanelRenderer {
               className: "acceptance-btn",
               title: item.evidence,
               ariaExpanded: String(isEvidenceOpen),
+              focusKey: `goal:acc:${item.id}:${idx}`,
               onClick: () => {
                 if (isEvidenceOpen) this.acceptanceEvidenceOpen.delete(key);
                 else this.acceptanceEvidenceOpen.add(key);
@@ -1347,13 +1501,14 @@ export class PanelRenderer {
           );
         }
         accList.appendChild(itemRow);
-      }
+      });
       if (!this.acceptanceExpanded && g.acceptanceOverflowTotal !== null) {
         accList.appendChild(
           el("button", {
             type: "button",
             className: "link-btn",
             text: `查看全部 ${g.acceptanceOverflowTotal} 条验收条件`,
+            focusKey: "goal:acc-more",
             onClick: () => {
               this.acceptanceExpanded = true;
               this.rerender();
@@ -1365,7 +1520,6 @@ export class PanelRenderer {
       section.appendChild(accWrap);
     }
 
-    // Goal changed history
     if (g.changedTurn !== null) {
       section.appendChild(
         el(
@@ -1376,6 +1530,7 @@ export class PanelRenderer {
             type: "button",
             className: "link-btn",
             text: this.goalHistoryExpanded ? "收起变化" : "查看变化",
+            focusKey: "goal:history-toggle",
             onClick: () => {
               this.goalHistoryExpanded = !this.goalHistoryExpanded;
               this.rerender();
@@ -1438,6 +1593,7 @@ export class PanelRenderer {
           type: "button",
           className: "link-btn",
           text: `更早的 ${p.overflowCount} 项`,
+          focusKey: "progress:more",
           onClick: () => {
             this.progressExpanded = true;
             this.rerender();
@@ -1549,6 +1705,7 @@ export class PanelRenderer {
               type: "button",
               className: "link-btn",
               text: "查看评审",
+              focusKey: "direction:review",
               onClick: () => void this.openReviewDetail(d.differsRoundId!),
             }),
           ),
@@ -1615,6 +1772,7 @@ export class PanelRenderer {
             type: "button",
             className: "link-btn",
             text: "查看",
+            focusKey: "advice:last-relay",
             onClick: () => void this.openReviewDetail(relay.roundId),
           }),
         ),
@@ -1625,6 +1783,7 @@ export class PanelRenderer {
   }
 
   private renderAdviceItem(item: AdviceItemVM): HTMLElement {
+    const lockGroup = `advice:${item.id}`;
     const errKey = `advice:${item.id}`;
     const err = this.actionErrors.get(errKey);
     const previewOpen = this.advicePreviewOpen.has(item.id);
@@ -1634,16 +1793,21 @@ export class PanelRenderer {
       actions.appendChild(el("span", { className: "advice-state muted-text", text: item.stateText }));
     }
     if (item.showSend) {
-      const sendBtn = el("button", {
+      const sendBtn = this.lockedButton(lockGroup, "send", {
         type: "button",
         className: "btn btn-primary btn-sm",
         text: "立即发给 GPT",
+        focusKey: `advice:send:${item.id}`,
         onClick: async () => {
           this.actionErrors.delete(errKey);
-          const outcome = await this.runBusy(`advice-send:${item.id}`, sendBtn, () =>
-            this.controller.sendAndCommit(item.preview, true, (token) =>
-              this.controller.api.deliver(token, { advice_id: item.id, how: "send" }),
-            ),
+          const outcome = await this.runLocked(
+            lockGroup,
+            "send",
+            () =>
+              this.controller.sendAndCommit(item.preview, true, (token) =>
+                this.controller.api.deliver(token, { advice_id: item.id, how: "send" }),
+              ),
+            true,
           );
           if (outcome && !outcome.ok) {
             this.actionErrors.set(errKey, outcome.message);
@@ -1654,16 +1818,21 @@ export class PanelRenderer {
       actions.appendChild(sendBtn);
     }
     if (item.showDraft) {
-      const draftBtn = el("button", {
+      const draftBtn = this.lockedButton(lockGroup, "draft", {
         type: "button",
         className: "btn btn-sm",
         text: "加入草稿",
+        focusKey: `advice:draft:${item.id}`,
         onClick: async () => {
           this.actionErrors.delete(errKey);
-          const outcome = await this.runBusy(`advice-draft:${item.id}`, draftBtn, () =>
-            this.controller.sendAndCommit(item.preview, false, (token) =>
-              this.controller.api.deliver(token, { advice_id: item.id, how: "draft" }),
-            ),
+          const outcome = await this.runLocked(
+            lockGroup,
+            "draft",
+            () =>
+              this.controller.sendAndCommit(item.preview, false, (token) =>
+                this.controller.api.deliver(token, { advice_id: item.id, how: "draft" }),
+              ),
+            true,
           );
           if (outcome && !outcome.ok) {
             this.actionErrors.set(errKey, outcome.message);
@@ -1679,6 +1848,7 @@ export class PanelRenderer {
         className: "link-btn",
         text: "查看发送全文",
         ariaExpanded: String(previewOpen),
+        focusKey: `advice:preview:${item.id}`,
         onClick: () => {
           if (previewOpen) this.advicePreviewOpen.delete(item.id);
           else this.advicePreviewOpen.add(item.id);
@@ -1706,6 +1876,7 @@ export class PanelRenderer {
   }
 
   private renderReworkGroup(group: ReworkGroupVM): HTMLElement {
+    const lockGroup = `rework:${group.key}`;
     const errKey = `rework:${group.key}`;
     const err = this.actionErrors.get(errKey);
     const previewOpen = this.reworkPreviewOpen.has(group.key);
@@ -1729,21 +1900,26 @@ export class PanelRenderer {
       return text;
     };
 
-    const doSendRework = async (send: boolean, btn: HTMLButtonElement): Promise<void> => {
+    const doSendRework = async (send: boolean, buttonKey: string): Promise<void> => {
       this.actionErrors.delete(errKey);
-      await this.runBusy(`rework-${send ? "send" : "draft"}:${group.key}`, btn, async () => {
-        const text = await fetchPreviewText();
-        if (!text) return;
-        const outcome = await this.controller.sendAndCommit(text, send, (token) =>
-          group.roundId !== null
-            ? this.controller.api.deliver(token, { round_id: group.roundId, how: send ? "send" : "draft" })
-            : this.controller.api.deliver(token, { advice_id: group.firstAdviceId, how: send ? "send" : "draft" }),
-        );
-        if (!outcome.ok) {
-          this.actionErrors.set(errKey, outcome.message);
-          this.rerender();
-        }
-      });
+      const outcome = await this.runLocked(
+        lockGroup,
+        buttonKey,
+        async () => {
+          const text = await fetchPreviewText();
+          if (!text) return null;
+          return this.controller.sendAndCommit(text, send, (token) =>
+            group.roundId !== null
+              ? this.controller.api.deliver(token, { round_id: group.roundId, how: send ? "send" : "draft" })
+              : this.controller.api.deliver(token, { advice_id: group.firstAdviceId, how: send ? "send" : "draft" }),
+          );
+        },
+        true,
+      );
+      if (outcome && !outcome.ok) {
+        this.actionErrors.set(errKey, outcome.message);
+        this.rerender();
+      }
     };
 
     const actions = el("div", { className: "action-row" });
@@ -1751,28 +1927,33 @@ export class PanelRenderer {
       actions.appendChild(el("span", { className: "advice-state muted-text", text: group.stateText }));
     }
     if (group.showSend) {
-      const sendBtn = el("button", {
-        type: "button",
-        className: "btn btn-primary btn-sm",
-        text: "立即发给 GPT",
-        onClick: () => void doSendRework(true, sendBtn),
-      });
-      actions.appendChild(sendBtn);
+      actions.appendChild(
+        this.lockedButton(lockGroup, "send", {
+          type: "button",
+          className: "btn btn-primary btn-sm",
+          text: "立即发给 GPT",
+          focusKey: `rework:send:${group.key}`,
+          onClick: () => void doSendRework(true, "send"),
+        }),
+      );
     }
     if (group.showDraft) {
-      const draftBtn = el("button", {
-        type: "button",
-        className: "btn btn-sm",
-        text: "加入草稿",
-        onClick: () => void doSendRework(false, draftBtn),
-      });
-      actions.appendChild(draftBtn);
+      actions.appendChild(
+        this.lockedButton(lockGroup, "draft", {
+          type: "button",
+          className: "btn btn-sm",
+          text: "加入草稿",
+          focusKey: `rework:draft:${group.key}`,
+          onClick: () => void doSendRework(false, "draft"),
+        }),
+      );
     }
-    const togglePreviewBtn = el("button", {
+    const togglePreviewBtn = this.lockedButton(`rework-prev:${group.key}`, "prev", {
       type: "button",
       className: "link-btn",
       text: "查看发送全文",
       ariaExpanded: String(previewOpen),
+      focusKey: `rework:preview:${group.key}`,
       onClick: async () => {
         if (previewOpen) {
           this.reworkPreviewOpen.delete(group.key);
@@ -1780,7 +1961,7 @@ export class PanelRenderer {
           return;
         }
         this.actionErrors.delete(errKey);
-        const text = await this.runBusy(`rework-prev:${group.key}`, togglePreviewBtn, fetchPreviewText);
+        const text = await this.runLocked(`rework-prev:${group.key}`, "prev", fetchPreviewText, false);
         if (text) {
           this.reworkPreviewOpen.add(group.key);
           this.rerender();
@@ -1800,7 +1981,7 @@ export class PanelRenderer {
     );
   }
 
-  // ---- Collapsible: Plans (7.9) -------------------------------------------------------------
+  // ---- Collapsible: Plans (7.9 & Rework #12, #13) -------------------------------------------
 
   private renderPlans(vm: Extract<PanelViewModel, { kind: "panel" }>): HTMLElement {
     const p = vm.plans;
@@ -1819,6 +2000,7 @@ export class PanelRenderer {
             type: "button",
             className: "link-btn",
             text: "查看各家方案",
+            focusKey: "plans:proposal",
             onClick: () => void this.openReviewDetail(p.proposalRound!),
           }),
         );
@@ -1841,6 +2023,7 @@ export class PanelRenderer {
               type: "button",
               className: "link-btn",
               text: "查看完整对比",
+              focusKey: "plans:compare",
               onClick: () => void this.openReviewDetail(p.compareRound!),
             }),
           ),
@@ -1866,6 +2049,7 @@ export class PanelRenderer {
           type: "button",
           className: "plan-point-btn",
           ariaExpanded: String(isOpen),
+          focusKey: `plans:pt:${idx}`,
           onClick: () => {
             if (isOpen) {
               this.openPlanPoints.delete(idx);
@@ -1892,8 +2076,20 @@ export class PanelRenderer {
 
       if (compareRound !== null) {
         const cached = this.compareDetailCache.get(compareRound);
+        const compareErr = this.compareDetailErrors.get(compareRound);
         if (!cached && this.compareDetailLoading.has(compareRound)) {
           detailBox.appendChild(el("div", { className: "muted-text", text: "正在加载各家主张…" }));
+        } else if (!cached && compareErr) {
+          detailBox.appendChild(el("div", { className: "field-error", text: compareErr }));
+          detailBox.appendChild(
+            el("button", {
+              type: "button",
+              className: "link-btn",
+              text: "重试",
+              focusKey: `plans:retry:${compareRound}:${idx}`,
+              onClick: () => void this.fetchCompareDetail(compareRound),
+            }),
+          );
         } else if (cached?.round?.detail?.compared?.entries) {
           const idSet = new Set(pt.pointIds);
           const entries = cached.round.detail.compared.entries.filter((e) => idSet.has(e.id));
@@ -1912,6 +2108,7 @@ export class PanelRenderer {
                     className: "link-btn",
                     text: "原文",
                     ariaExpanded: String(origOpen),
+                    focusKey: `plans:orig:${origKey}`,
                     onClick: () => {
                       if (origOpen) this.openPlanOriginals.delete(origKey);
                       else this.openPlanOriginals.add(origKey);
@@ -1940,16 +2137,19 @@ export class PanelRenderer {
   private async fetchCompareDetail(roundId: number): Promise<void> {
     if (this.compareDetailLoading.has(roundId)) return;
     this.compareDetailLoading.add(roundId);
+    this.compareDetailErrors.delete(roundId);
     this.rerender();
     const res = await this.controller.withToken((token) => this.controller.api.reviewDetail(token, roundId));
     this.compareDetailLoading.delete(roundId);
     if (res.ok) {
       this.compareDetailCache.set(roundId, res);
+    } else {
+      this.compareDetailErrors.set(roundId, res.error.message);
     }
     this.rerender();
   }
 
-  // ---- Collapsible: Reviews (7.10 & 7.11) ---------------------------------------------------
+  // ---- Collapsible: Reviews (7.10, 7.11 & Rework #8, #10, #11, #13, #15) --------------------
 
   private renderReviews(vm: Extract<PanelViewModel, { kind: "panel" }>): HTMLElement {
     const r = vm.reviews;
@@ -1957,65 +2157,87 @@ export class PanelRenderer {
     const nowMs = this.controller.getNowMs();
     const body = el("div", { className: "collapsible-body" });
 
-    // Merge snapshot items + loaded older pages + optional temporary deep-linked record at top.
-    const rows: ReviewRowVM[] = [];
-    const seen = new Set<number>();
+    const snapshotItems = Array.isArray(this.lastState?.snapshot?.reviews?.items)
+      ? this.lastState!.snapshot!.reviews!.items!
+      : [];
+    const display = this.reviewStore.getDisplayRounds(snapshotItems);
+    const rows: ReviewRowVM[] = display.rows.map((item) => formatReviewRow(item, nowMs, ctx.locale, ctx.timeZone));
 
-    if (this.tempTopRound && !r.items.some((item) => item.id === this.tempTopRound!.id)) {
-      rows.push(formatReviewRow(this.tempTopRound, nowMs, ctx.locale, ctx.timeZone));
-      seen.add(this.tempTopRound.id);
-    }
-    for (const item of r.items) {
-      if (!seen.has(item.id)) {
-        rows.push(item);
-        seen.add(item.id);
-      }
-    }
-    for (const extra of this.extraReviews) {
-      if (!seen.has(extra.id)) {
-        rows.push(formatReviewRow(extra, nowMs, ctx.locale, ctx.timeZone));
-        seen.add(extra.id);
-      }
-    }
-
-    if (rows.length === 0) {
+    if (rows.length === 0 && display.placeholderRoundId === null) {
       body.appendChild(el("div", { className: "muted-text", text: r.emptyText || "还没有评审记录" }));
     } else {
       const list = el("div", { className: "review-list" });
+      // Out-of-list deep-link placeholder while loading or if detail fetch failed (#11).
+      if (display.placeholderRoundId !== null) {
+        const pid = display.placeholderRoundId;
+        list.appendChild(this.renderTempPlaceholderRow(pid));
+      }
       for (const row of rows) {
         list.appendChild(this.renderReviewRow(row));
       }
       body.appendChild(list);
 
-      const loadedFromStore = rows.length - (this.tempTopRound && !r.items.some((i) => i.id === this.tempTopRound!.id) ? 1 : 0);
-      const showMore = this.extraReviewsMore !== null ? this.extraReviewsMore : r.count > loadedFromStore;
-      if (showMore) {
-        const lastId = rows[rows.length - 1].id;
-        const moreBtn = el("button", {
+      if (display.hasMore && display.lastStoreId !== null) {
+        const beforeId = display.lastStoreId;
+        const moreBtn = this.lockedButton("reviews-more", "more", {
           type: "button",
           className: "link-btn load-more-btn",
           text: "加载更早的",
+          focusKey: "review:more",
           onClick: async () => {
-            const res = await this.runBusy("reviews-more", moreBtn, () =>
-              this.controller.withToken((token) => this.controller.api.reviewList(token, lastId)),
+            this.actionErrors.delete("reviews-more");
+            const res = await this.runLocked(
+              "reviews-more",
+              "more",
+              () => this.controller.withToken((token) => this.controller.api.reviewList(token, beforeId)),
+              false,
             );
-            if (res && res.ok) {
+            if (!res) return;
+            if (res.ok) {
               const items = Array.isArray(res.items) ? res.items : [];
-              this.extraReviews = [...this.extraReviews, ...items];
-              this.extraReviewsMore = Boolean(res.more);
+              this.reviewStore.appendOlderPage(items, Boolean(res.more));
+              this.rerender();
+            } else {
+              this.actionErrors.set("reviews-more", res.error.message);
               this.rerender();
             }
           },
         });
         body.appendChild(moreBtn);
+        const moreErr = this.actionErrors.get("reviews-more");
+        if (moreErr) {
+          body.appendChild(el("div", { className: "field-error", text: moreErr }));
+        }
       }
     }
 
     return this.renderCollapsibleSection("reviews", r.title, body);
   }
 
+  private renderTempPlaceholderRow(roundId: number): HTMLElement {
+    const wrap = el("div", { className: "review-row-wrap", attrs: { "data-round-id": String(roundId) } });
+    wrap.appendChild(
+      el(
+        "button",
+        {
+          type: "button",
+          className: "review-row-btn",
+          ariaExpanded: "true",
+          focusKey: `review:row:${roundId}`,
+          onClick: () => {
+            this.reviewStore.closeRow(roundId);
+            this.rerender();
+          },
+        },
+        el("div", { className: "review-row-meta" }, el("span", { className: "review-trigger", text: "记录详情" })),
+      ),
+    );
+    wrap.appendChild(this.buildDetailPane(roundId));
+    return wrap;
+  }
+
   private renderReviewRow(row: ReviewRowVM): HTMLElement {
-    const isOpen = this.openReviewIds.has(row.id);
+    const isOpen = this.reviewStore.isOpen(row.id);
     const wrap = el("div", { className: "review-row-wrap", attrs: { "data-round-id": String(row.id) } });
 
     wrap.appendChild(
@@ -2025,20 +2247,15 @@ export class PanelRenderer {
           type: "button",
           className: "review-row-btn",
           ariaExpanded: String(isOpen),
-          attrs: { "data-focus-key": `review:row:${row.id}` },
+          focusKey: `review:row:${row.id}`,
           onClick: () => {
             if (isOpen) {
-              this.openReviewIds.delete(row.id);
-              // Do not keep running details cached once collapsed (7.11).
-              if (this.reviewDetailCache.get(row.id)?.round?.status === "running") {
-                this.reviewDetailCache.delete(row.id);
-              }
+              this.reviewStore.closeRow(row.id);
               this.rerender();
             } else {
-              this.openReviewIds.add(row.id);
-              const cached = this.reviewDetailCache.get(row.id);
-              if (!cached || cached.round?.status === "running" || row.status === "running") {
-                void this.fetchReviewDetail(row.id, true);
+              const needsFetch = this.reviewStore.openRow(row.id, true);
+              if (needsFetch || row.status === "running") {
+                void this.fetchReviewDetail(row.id);
               } else {
                 this.rerender();
               }
@@ -2056,71 +2273,85 @@ export class PanelRenderer {
     );
 
     if (isOpen) {
-      const resynthErrKey = `resynth:${row.id}`;
-      wrap.appendChild(
-        renderReviewDetailPane({
-          roundId: row.id,
-          loading: this.reviewDetailLoading.has(row.id),
-          error: this.reviewDetailErrors.get(row.id) ?? null,
-          data: this.reviewDetailCache.get(row.id),
-          openSubdetails: this.openReviewSubdetails,
-          resynthError: this.actionErrors.get(resynthErrKey) ?? null,
-          onResynthesize: async (rid, btn) => {
-            this.actionErrors.delete(resynthErrKey);
-            const res = await this.runBusy(resynthErrKey, btn, () =>
-              this.controller.withToken(
-                (token) => this.controller.api.convene(token, { what: "resynthesize", round_id: rid }),
-                { mutates: true },
-              ),
-            );
-            if (res && !res.ok) {
-              this.actionErrors.set(resynthErrKey, res.error.message);
-              this.rerender();
-            }
-          },
-        }),
-      );
+      wrap.appendChild(this.buildDetailPane(row.id));
     }
     return wrap;
   }
 
-  async openReviewDetail(roundId: number): Promise<void> {
-    this.openSections.reviews = true;
-    this.openReviewIds.add(roundId);
-    this.pendingScrollToRoundId = roundId;
-    await this.fetchReviewDetail(roundId, true);
+  private buildDetailPane(roundId: number): HTMLElement {
+    const resynthGroup = `resynth:${roundId}`;
+    return renderReviewDetailPane({
+      roundId,
+      loading: this.reviewStore.isLoading(roundId),
+      error: this.reviewStore.getError(roundId),
+      data: this.reviewStore.getDetail(roundId),
+      openSubdetails: this.reviewStore.getOpenSubdetails(),
+      resynthError: this.actionErrors.get(resynthGroup) ?? null,
+      resynthLocked: this.busy.isLocked(resynthGroup),
+      resynthBusy: this.busy.isActiveButton(resynthGroup, "resynth"),
+      onResynthesize: async (rid) => {
+        this.actionErrors.delete(resynthGroup);
+        const res = await this.runLocked(
+          resynthGroup,
+          "resynth",
+          () =>
+            this.controller.withToken(
+              (token) => this.controller.api.convene(token, { what: "resynthesize", round_id: rid }),
+              { mutates: true },
+            ),
+          true,
+        );
+        if (res && !res.ok) {
+          this.actionErrors.set(resynthGroup, res.error.message);
+          this.rerender();
+        }
+      },
+      onRetryLoad: (rid) => {
+        void this.fetchReviewDetail(rid);
+      },
+    });
   }
 
-  private async fetchReviewDetail(roundId: number, force = false): Promise<void> {
-    if (!force && this.reviewDetailCache.has(roundId)) {
+  async openReviewDetail(roundId: number): Promise<void> {
+    this.openSections.reviews = true;
+    const snapshotItems = Array.isArray(this.lastState?.snapshot?.reviews?.items)
+      ? this.lastState!.snapshot!.reviews!.items!
+      : [];
+    const inList = this.reviewStore.hasInRegularList(roundId, snapshotItems);
+    const needsFetch = this.reviewStore.openRow(roundId, inList);
+    this.reviewStore.setPendingScrollRoundId(roundId);
+    if (needsFetch) {
+      await this.fetchReviewDetail(roundId);
+    } else {
       this.rerender();
-      return;
     }
-    if (this.reviewDetailLoading.has(roundId)) return;
-    this.reviewDetailLoading.add(roundId);
-    this.reviewDetailErrors.delete(roundId);
+  }
+
+  private async fetchReviewDetail(roundId: number): Promise<void> {
+    if (this.reviewStore.isLoading(roundId)) return;
+    this.reviewStore.beginFetch(roundId);
     this.rerender();
 
     const res = await this.controller.withToken((token) => this.controller.api.reviewDetail(token, roundId));
-    this.reviewDetailLoading.delete(roundId);
     if (!res.ok) {
-      this.reviewDetailErrors.set(roundId, res.error.message);
+      this.reviewStore.finishFetchError(roundId, res.error.message);
       this.rerender();
       return;
     }
-    this.reviewDetailCache.set(roundId, res);
 
-    // If this round is not in the current list, show it temporarily at the top (7.11).
-    const snapshotItems = this.lastState?.snapshot?.reviews?.items ?? [];
-    const inList =
-      snapshotItems.some((r) => r.id === roundId) || this.extraReviews.some((r) => r.id === roundId);
-    if (!inList && res.round) {
-      this.tempTopRound = res.round;
+    const snapshotItems = Array.isArray(this.lastState?.snapshot?.reviews?.items)
+      ? this.lastState!.snapshot!.reviews!.items!
+      : [];
+    const inRegularList = this.reviewStore.hasInRegularList(roundId, snapshotItems);
+    this.reviewStore.finishFetchSuccess(roundId, res, inRegularList);
+    // Keep scroll target active if this was an out-of-list record that just loaded (#11).
+    if (!inRegularList && this.reviewStore.isOpen(roundId)) {
+      this.reviewStore.setPendingScrollRoundId(roundId);
     }
     this.rerender();
   }
 
-  // ---- Collapsible: Ask (7.12) --------------------------------------------------------------
+  // ---- Collapsible: Ask (7.12 & Rework #15, #20) --------------------------------------------
 
   private renderAsk(vm: Extract<PanelViewModel, { kind: "panel" }>): HTMLElement {
     const a = vm.ask;
@@ -2130,34 +2361,43 @@ export class PanelRenderer {
       body.appendChild(el("div", { className: "ask-pending-q", text: a.question }));
     }
 
+    const askLocked = this.busy.isLocked("ask-submit");
     const textarea = el("textarea", {
       className: "textarea-input",
       rows: 2,
       maxLength: 2000,
       placeholder: a.placeholder,
+      ariaLabel: "向评审团提问",
       value: this.askDraft,
-      attrs: { "data-focus-key": "ask:input" },
+      focusKey: "ask:input",
       onInput: () => {
         this.askDraft = textarea.value;
-        askBtn.disabled = a.busy || this.askDraft.trim().length === 0;
+        askBtn.disabled = a.busy || askLocked || this.askDraft.trim().length === 0;
       },
     });
 
-    const askBtn = el("button", {
+    const askBtn = this.lockedButton("ask-submit", "submit", {
       type: "button",
       className: "btn btn-primary btn-sm",
       text: "提问",
+      focusKey: "ask:submit",
       disabled: a.busy || this.askDraft.trim().length === 0,
       onClick: async () => {
         const question = this.askDraft.trim();
         if (!question) return;
         this.actionErrors.delete("ask");
-        const res = await this.runBusy("ask-submit", askBtn, () =>
-          this.controller.withToken((token) => this.controller.api.ask(token, question), { mutates: true }),
+        const res = await this.runLocked(
+          "ask-submit",
+          "submit",
+          () => this.controller.withToken((token) => this.controller.api.ask(token, question), { mutates: true }),
+          true,
         );
         if (!res) return;
         if (res.ok) {
-          this.askDraft = "";
+          // Only clear draft if the user did not start typing a new question while waiting (#15).
+          if (shouldClearAskDraft(this.askDraft, question)) {
+            this.askDraft = "";
+          }
           this.rerender();
         } else {
           this.actionErrors.set("ask", res.error.message);
@@ -2221,7 +2461,7 @@ export class PanelRenderer {
           const det = el(
             "details",
             { className: "sub-details" },
-            el("summary", { text: "各家原话" }),
+            el("summary", { text: "各家原话", focusKey: "ask:originals" }),
             renderAnswersList(),
           );
           det.open = this.askOriginalsOpen;
@@ -2270,7 +2510,7 @@ export class PanelRenderer {
       el("summary", {
         className: "collapsible-summary",
         text: title,
-        attrs: { "data-focus-key": `section:${key}` },
+        focusKey: `section:${key}`,
       }),
       body,
     );
@@ -2311,14 +2551,14 @@ export class PanelRenderer {
 
   private syncElapsedTimer(): void {
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-    const hasLive = this.panelHost.querySelector(".live-elapsed") !== null;
+    const hasLive = !this.overlayOpen && this.panelHost.querySelector(".live-elapsed") !== null;
     if (hidden || !hasLive) {
       this.stopElapsedTimer();
       return;
     }
     if (this.elapsedTimer !== null) return;
     this.elapsedTimer = setInterval(() => {
-      if (document.visibilityState === "hidden") {
+      if (document.visibilityState === "hidden" || this.overlayOpen) {
         this.stopElapsedTimer();
         return;
       }
@@ -2345,15 +2585,37 @@ export class PanelRenderer {
     }
   }
 
-  private async runBusy<T>(key: string, btn: HTMLButtonElement, fn: () => Promise<T>): Promise<T | undefined> {
-    if (this.busyKeys.has(key)) return undefined;
-    this.busyKeys.add(key);
-    setButtonBusy(btn, true);
+  private lockedButton(
+    lockGroup: string,
+    buttonKey: string,
+    props: Parameters<typeof el<"button">>[1],
+  ): HTMLButtonElement {
+    const btn = el("button", props);
+    applyButtonLockState(btn, this.busy.isLocked(lockGroup), this.busy.isActiveButton(lockGroup, buttonKey));
+    return btn;
+  }
+
+  private async runLocked<T>(
+    group: string,
+    buttonKey: string,
+    fn: () => Promise<T>,
+    waitForRefresh: boolean,
+  ): Promise<T | undefined> {
+    if (!this.busy.tryAcquire(group, buttonKey)) return undefined;
+    this.rerender();
     try {
-      return await fn();
+      const result = await fn();
+      const succeeded =
+        result !== null &&
+        result !== undefined &&
+        (typeof result !== "object" || !("ok" in (result as Record<string, unknown>)) || Boolean((result as { ok?: unknown }).ok));
+      if (waitForRefresh && succeeded) {
+        await this.controller.whenRefreshed();
+      }
+      return result;
     } finally {
-      this.busyKeys.delete(key);
-      if (btn.isConnected) setButtonBusy(btn, false);
+      this.busy.release(group);
+      this.rerender();
     }
   }
 }

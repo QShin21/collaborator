@@ -467,6 +467,16 @@ function bootPreview(): void {
           return;
         }
         if (args.what === "resynthesize") {
+          const rid = typeof args.round_id === "number" ? args.round_id : null;
+          if (rid !== null && activeSnapshot?.reviews?.items) {
+            const row = activeSnapshot.reviews.items.find((r) => r.id === rid);
+            if (row && row.status === "synthesis_failed") {
+              row.status = "done";
+              row.summary = "偏离目标 · 已重新综合两家意见";
+              row.finished_ms = Date.now();
+              activeSnapshot.version = (activeSnapshot.version ?? 1) + 1;
+            }
+          }
           reply({ ok: true, round_id: args.round_id });
           return;
         }

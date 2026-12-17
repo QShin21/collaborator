@@ -1,5 +1,15 @@
-import { captureFocus, clearChildren, copyPlainText, diagDot, el, restoreFocus, setButtonBusy, showConfirmModal } from "../dom";
+import {
+  applyButtonLockState,
+  captureFocus,
+  clearChildren,
+  copyPlainText,
+  diagDot,
+  el,
+  restoreFocus,
+  showConfirmModal,
+} from "../dom";
 import type { Bridge } from "../bridge";
+import { BusyLock, RenderScheduler } from "../render-guard";
 import type { SupervisorSettings } from "../types";
 import { HomeController, type HomeControllerState } from "./controller";
 import {
@@ -30,25 +40,48 @@ export class HomeView {
   private readonly container: HTMLElement;
   private readonly bridge: Bridge;
   private readonly standalone: boolean;
+  private readonly scheduler: RenderScheduler;
+  private readonly busy = new BusyLock();
 
+  private latestState: HomeControllerState | null = null;
   private priceTableOpen = false;
   private addingDirMode: "none" | "setup" | "settings" = "none";
   private dirDraft = "";
   private copiedFeedback = false;
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
   private manualCopyText: string | null = null;
-  private readonly busyKeys = new Set<string>();
+
+  // Preserves unsaved input drafts across re-renders and prevents duplicate blur/Enter submits (#1).
+  private readonly inputDrafts = new Map<string, string>();
+  private readonly committingFields = new Set<string>();
+
+  private readonly boundCompStart: () => void;
+  private readonly boundCompEnd: () => void;
 
   constructor(options: HomeViewOptions) {
     this.container = options.container;
     this.bridge = options.bridge;
     this.standalone = options.standalone;
+    this.scheduler = new RenderScheduler(() => {
+      if (this.latestState) {
+        this.renderNow(this.latestState);
+      }
+    });
+
+    this.boundCompStart = () => this.scheduler.beginComposition();
+    this.boundCompEnd = () => this.scheduler.endComposition();
+    this.container.addEventListener("compositionstart", this.boundCompStart);
+    this.container.addEventListener("compositionend", this.boundCompEnd);
+
     this.controller = new HomeController({
       bridge: options.bridge,
       standalone: options.standalone,
       initialTab: options.initialTab,
       initialScrollTarget: options.initialScrollTarget,
-      onChange: (state) => this.render(state),
+      onChange: (state) => {
+        this.latestState = state;
+        this.scheduler.requestRender();
+      },
     });
   }
 
@@ -58,15 +91,22 @@ export class HomeView {
 
   destroy(): void {
     this.controller.stop();
+    this.container.removeEventListener("compositionstart", this.boundCompStart);
+    this.container.removeEventListener("compositionend", this.boundCompEnd);
     if (this.copiedTimer !== null) {
       clearTimeout(this.copiedTimer);
       this.copiedTimer = null;
     }
   }
 
-  private render(state: HomeControllerState): void {
+  private requestRender(): void {
+    this.latestState = this.controller.getState();
+    this.scheduler.requestRender();
+  }
+
+  private renderNow(state: HomeControllerState): void {
     const savedFocus = captureFocus(this.container);
-    const scrollParent = this.container.closest(".overlay-body") ?? document.scrollingElement;
+    const scrollParent = document.scrollingElement;
     const savedScroll = scrollParent ? scrollParent.scrollTop : 0;
 
     clearChildren(this.container);
@@ -79,7 +119,7 @@ export class HomeView {
     }
 
     const tabs = visibleTabs(state.setupComplete, state.allowDiagnosticsBeforeSetup);
-    root.appendChild(this.renderHeader(tabs, state.activeTab, state.savedToastVisible));
+    root.appendChild(this.renderHeader(tabs, state.activeTab, state.toastMessage));
 
     if (state.loadError && state.activeTab !== "diagnostics") {
       root.appendChild(
@@ -94,18 +134,21 @@ export class HomeView {
               type: "button",
               className: "btn btn-primary",
               text: "重试",
+              focusKey: "home:retry",
               onClick: () => void this.controller.loadHomeOverview(state.activeTab),
             }),
             el("button", {
               type: "button",
               className: "btn",
               text: "打开诊断",
+              focusKey: "home:diag",
               onClick: () => this.controller.setTab("diagnostics"),
             }),
           ),
         ),
       );
       this.container.appendChild(root);
+      restoreFocus(this.container, savedFocus, (fn) => this.scheduler.withProgrammaticFocus(fn));
       return;
     }
 
@@ -131,7 +174,7 @@ export class HomeView {
     } else if (scrollParent) {
       scrollParent.scrollTop = savedScroll;
     }
-    restoreFocus(this.container, savedFocus);
+    restoreFocus(this.container, savedFocus, (fn) => this.scheduler.withProgrammaticFocus(fn));
   }
 
   private renderSkeleton(): HTMLElement {
@@ -145,7 +188,7 @@ export class HomeView {
     );
   }
 
-  private renderHeader(tabs: HomeTab[], activeTab: HomeTab, savedToastVisible: boolean): HTMLElement {
+  private renderHeader(tabs: HomeTab[], activeTab: HomeTab, toastMessage: string | null): HTMLElement {
     const tabList = el("div", { className: "home-tabs", role: "tablist" });
     tabs.forEach((tab, idx) => {
       const isSelected = tab === activeTab;
@@ -156,10 +199,8 @@ export class HomeView {
           className: isSelected ? "home-tab is-active" : "home-tab",
           text: TAB_LABELS[tab],
           tabIndex: isSelected ? 0 : -1,
-          attrs: {
-            "aria-selected": String(isSelected),
-            "data-focus-key": `tab:${tab}`,
-          },
+          focusKey: `tab:${tab}`,
+          attrs: { "aria-selected": String(isSelected) },
           onClick: () => this.controller.setTab(tab),
           onKeyDown: (e) => {
             if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
@@ -176,8 +217,8 @@ export class HomeView {
     });
 
     const toast = el("span", {
-      className: savedToastVisible ? "saved-toast is-visible" : "saved-toast",
-      text: savedToastVisible ? "已保存" : "",
+      className: toastMessage ? "saved-toast is-visible" : "saved-toast",
+      text: toastMessage ?? "",
       ariaLive: "polite",
     });
 
@@ -186,10 +227,7 @@ export class HomeView {
 
   // ---- Supervisor Cards (9.1 & 9.5) ---------------------------------------------------------
 
-  private renderSupervisorCards(
-    supervisors: SupervisorSettings[],
-    state: HomeControllerState,
-  ): HTMLElement {
+  private renderSupervisorCards(supervisors: SupervisorSettings[], state: HomeControllerState): HTMLElement {
     const list = el("div", { className: "supervisor-list" });
     for (const sup of supervisors) {
       const runtime = state.seatModels[sup.seat];
@@ -211,37 +249,65 @@ export class HomeView {
       );
 
       if (vm.showOpenKeyButton) {
-        const btn = el("button", {
-          type: "button",
-          className: "btn",
-          text: "打开密钥设置窗口",
-          onClick: () => void this.runBusyButton(`open-key-${sup.seat}`, btn, () => this.controller.openKeyWindow()),
-        });
+        const lockKey = `open-key-${sup.seat}`;
+        const btn = this.lockedButton(
+          lockKey,
+          lockKey,
+          {
+            type: "button",
+            className: "btn",
+            text: "打开密钥设置窗口",
+            focusKey: `sup:open-key:${sup.seat}`,
+            onClick: () => void this.runLocked(lockKey, lockKey, () => this.controller.openKeyWindow()),
+          },
+        );
         card.appendChild(el("div", { className: "action-row" }, btn));
       }
 
       if (vm.showRetryButtons) {
-        const retryBtn = el("button", {
+        const retryGroup = `seat-retry:${sup.seat}`;
+        const retryBtn = this.lockedButton(retryGroup, "retry", {
           type: "button",
           className: "btn",
           text: "重新测试",
+          focusKey: `sup:retry:${sup.seat}`,
           onClick: () =>
-            void this.runBusyButton(`retry-seat-${sup.seat}`, retryBtn, () =>
+            void this.runLocked(retryGroup, "retry", () =>
               this.controller.probeSeatModels(sup.seat, { force: true, autoRecommend: true }),
             ),
         });
-        const editBtn = el("button", {
+        const editBtn = this.lockedButton(retryGroup, "edit", {
           type: "button",
           className: "btn",
           text: "修改设置",
-          onClick: () => void this.runBusyButton(`edit-seat-${sup.seat}`, editBtn, () => this.controller.openKeyWindow()),
+          focusKey: `sup:edit:${sup.seat}`,
+          onClick: () => void this.runLocked(retryGroup, "edit", () => this.controller.openKeyWindow()),
         });
         card.appendChild(el("div", { className: "action-row" }, retryBtn, editBtn));
       }
 
       if (vm.showModelSelects) {
-        card.appendChild(this.renderModelSelect(sup.seat, "fast_model", "快速模型（每轮检查用）", vm.fastModel, vm.modelOptions, vm.modelsLoading));
-        card.appendChild(this.renderModelSelect(sup.seat, "strong_model", "强模型（关键节点细看用）", vm.strongModel, vm.modelOptions, vm.modelsLoading));
+        card.appendChild(
+          this.renderModelSelect(sup.seat, "fast_model", "快速模型（每轮检查用）", vm.fastModel, vm.modelOptions, vm.modelsLoading),
+        );
+        card.appendChild(
+          this.renderModelSelect(sup.seat, "strong_model", "强模型（关键节点细看用）", vm.strongModel, vm.modelOptions, vm.modelsLoading),
+        );
+        if (vm.modelsError) {
+          const retryGroup = `seat-models-retry:${sup.seat}`;
+          const retryBtn = this.lockedButton(retryGroup, "retry", {
+            type: "button",
+            className: "btn btn-sm",
+            text: "重新测试",
+            focusKey: `sup:models-retry:${sup.seat}`,
+            onClick: () =>
+              void this.runLocked(retryGroup, "retry", () =>
+                this.controller.ensureSeatModelsForDropdown(sup.seat, { allowRetry: true }),
+              ),
+          });
+          card.appendChild(el("div", { className: "field-error", text: vm.modelsError }));
+          card.appendChild(el("div", { className: "action-row" }, retryBtn));
+        }
       }
 
       if (vm.needsConsent) {
@@ -255,22 +321,25 @@ export class HomeView {
                 type: "button",
                 className: "link-btn",
                 text: "展开确认发送范围",
+                focusKey: `sup:consent-expand:${sup.seat}`,
                 onClick: () => this.controller.toggleConsentCollapsed(sup.seat, false),
               }),
             ),
           );
         } else {
-          const agreeBtn = el("button", {
+          const consentGroup = `consent:${sup.seat}`;
+          const agreeBtn = this.lockedButton(consentGroup, "agree", {
             type: "button",
             className: "btn btn-primary",
             text: "同意发送到新地址",
-            onClick: () =>
-              void this.runBusyButton(`consent-${sup.seat}`, agreeBtn, () => this.controller.consentSeat(sup.seat)),
+            focusKey: `sup:consent-agree:${sup.seat}`,
+            onClick: () => void this.runLocked(consentGroup, "agree", () => this.controller.consentSeat(sup.seat)),
           });
-          const skipBtn = el("button", {
+          const skipBtn = this.lockedButton(consentGroup, "skip", {
             type: "button",
             className: "btn",
             text: "暂不启用",
+            focusKey: `sup:consent-skip:${sup.seat}`,
             onClick: () => this.controller.toggleConsentCollapsed(sup.seat, true),
           });
           card.appendChild(
@@ -278,13 +347,14 @@ export class HomeView {
               "div",
               { className: "consent-box" },
               el("p", { className: "consent-note", text: "确认之前不会向这个地址发送任何对话。" }),
-              el("div", { className: "consent-hosts" }, el("div", { text: `原地址：${vm.oldHostText}` }), el("div", { text: `新地址：${vm.newHostText}` })),
-              el("div", { className: "consent-list-title", text: "会发送" }),
               el(
-                "ul",
-                { className: "bullet-list" },
-                ...WILL_SEND_ITEMS.map((item) => el("li", { text: item })),
+                "div",
+                { className: "consent-hosts" },
+                el("div", { text: `原地址：${vm.oldHostText}` }),
+                el("div", { text: `新地址：${vm.newHostText}` }),
               ),
+              el("div", { className: "consent-list-title", text: "会发送" }),
+              el("ul", { className: "bullet-list" }, ...WILL_SEND_ITEMS.map((item) => el("li", { text: item }))),
               el("div", { className: "action-row" }, agreeBtn, skipBtn),
             ),
           );
@@ -307,18 +377,27 @@ export class HomeView {
     options: Array<{ id: string; label: string }>,
     loading: boolean,
   ): HTMLElement {
+    const lockGroup = `model-save:${seat}:${field}`;
     const select = el("select", {
       className: "select-input",
-      attrs: { "data-focus-key": `model:${seat}:${field}` },
-      onFocus: () => void this.controller.ensureSeatModelsForDropdown(seat),
-      onClick: () => void this.controller.ensureSeatModelsForDropdown(seat),
+      focusKey: `model:${seat}:${field}`,
+      disabled: this.busy.isLocked(lockGroup),
+      onFocus: () => {
+        // Ignore programmatic focus restored after re-render, and don't auto-retry failed fetches (#7).
+        if (this.scheduler.isRestoringFocus()) return;
+        void this.controller.ensureSeatModelsForDropdown(seat, { allowRetry: false });
+      },
+      onMouseDown: () => {
+        // Active user click may retry a previously failed model list fetch (#7).
+        void this.controller.ensureSeatModelsForDropdown(seat, { allowRetry: true });
+      },
       onChange: async () => {
         const nextVal = select.value;
-        select.disabled = true;
-        const ok = await this.controller.saveSupervisorModel(seat, field, nextVal);
+        const ok = await this.runLocked(lockGroup, "select", () =>
+          this.controller.saveSupervisorModel(seat, field, nextVal),
+        );
         if (!ok && select.isConnected) {
           select.value = currentValue;
-          select.disabled = false;
         }
       },
     });
@@ -339,26 +418,21 @@ export class HomeView {
   // ---- Setup Wizard (9.2) -------------------------------------------------------------------
 
   private renderSetupTab(state: HomeControllerState): HTMLElement {
-    if (state.setupStep === 4) {
-      return this.renderSetupDone(state);
-    }
-    if (state.setupStep === 2) {
-      return this.renderSetupStep2(state);
-    }
-    if (state.setupStep === 3) {
-      return this.renderSetupStep3(state);
-    }
+    if (state.setupStep === 4) return this.renderSetupDone(state);
+    if (state.setupStep === 2) return this.renderSetupStep2(state);
+    if (state.setupStep === 3) return this.renderSetupStep3(state);
     return this.renderSetupStep1(state);
   }
 
   private renderSetupStep1(state: HomeControllerState): HTMLElement {
     const supervisors = Array.isArray(state.settings?.supervisors) ? state.settings.supervisors : [];
     const canNext = canAdvanceSetupStep1(state.settings);
-    const keyBtn = el("button", {
+    const keyBtn = this.lockedButton("setup-open-key", "open", {
       type: "button",
       className: "btn btn-primary",
       text: "打开密钥设置窗口",
-      onClick: () => void this.runBusyButton("setup-open-key", keyBtn, () => this.controller.openKeyWindow()),
+      focusKey: "setup:open-key",
+      onClick: () => void this.runLocked("setup-open-key", "open", () => this.controller.openKeyWindow()),
     });
 
     return el(
@@ -383,6 +457,7 @@ export class HomeView {
           type: "button",
           className: "btn btn-primary",
           text: "下一步",
+          focusKey: "setup:step1-next",
           disabled: !canNext,
           onClick: () => this.controller.setSetupStep(2),
         }),
@@ -423,11 +498,7 @@ export class HomeView {
             "div",
             { className: "field-block" },
             el("div", { className: "sub-heading", text: "发往" }),
-            el(
-              "ul",
-              { className: "bullet-list" },
-              ...targets.map((t) => el("li", { text: `${t.name}：${t.host}` })),
-            ),
+            el("ul", { className: "bullet-list" }, ...targets.map((t) => el("li", { text: `${t.name}：${t.host}` }))),
           )
         : null,
       el(
@@ -436,7 +507,7 @@ export class HomeView {
         el("input", {
           type: "checkbox",
           checked: state.setupIncludeExisting,
-          attrs: { "data-focus-key": "setup:include-existing" },
+          focusKey: "setup:include-existing",
           onChange: (e) =>
             this.controller.updateSetupDraft({ includeExisting: (e.target as HTMLInputElement).checked }),
         }),
@@ -455,7 +526,7 @@ export class HomeView {
         el("input", {
           type: "checkbox",
           checked: state.setupConsentChecked,
-          attrs: { "data-focus-key": "setup:consent" },
+          focusKey: "setup:consent",
           onChange: (e) =>
             this.controller.updateSetupDraft({ consentChecked: (e.target as HTMLInputElement).checked }),
         }),
@@ -468,12 +539,14 @@ export class HomeView {
           type: "button",
           className: "btn",
           text: "上一步",
+          focusKey: "setup:step2-prev",
           onClick: () => this.controller.setSetupStep(1),
         }),
         el("button", {
           type: "button",
           className: "btn btn-primary",
           text: "下一步",
+          focusKey: "setup:step2-next",
           disabled: !state.setupConsentChecked,
           onClick: () => this.controller.setSetupStep(3),
         }),
@@ -482,11 +555,12 @@ export class HomeView {
   }
 
   private renderSetupStep3(state: HomeControllerState): HTMLElement {
-    const saveBtn = el("button", {
+    const saveBtn = this.lockedButton("setup-submit", "submit", {
       type: "button",
       className: "btn btn-primary",
       text: "保存并开启监督",
-      onClick: () => void this.runBusyButton("setup-submit", saveBtn, () => this.controller.submitSetupStep3()),
+      focusKey: "setup:submit",
+      onClick: () => void this.runLocked("setup-submit", "submit", () => this.controller.submitSetupStep3()),
     });
 
     return el(
@@ -509,7 +583,7 @@ export class HomeView {
                 name: "setup-intensity",
                 value: opt.value,
                 checked: state.setupIntensity === opt.value,
-                attrs: { "data-focus-key": `setup:intensity:${opt.value}` },
+                focusKey: `setup:intensity:${opt.value}`,
                 onChange: () => this.controller.updateSetupDraft({ intensity: opt.value }),
               }),
               el(
@@ -531,8 +605,12 @@ export class HomeView {
           className: "text-input narrow-input",
           value: state.setupDailyBudget,
           placeholder: "不限",
-          attrs: { "data-focus-key": "setup:daily-budget", inputmode: "decimal" },
-          onInput: (e) => this.controller.updateSetupDraft({ dailyBudget: (e.target as HTMLInputElement).value }),
+          focusKey: "setup:daily-budget",
+          attrs: { inputmode: "decimal" },
+          onInput: (e) => {
+            // Update draft without triggering full DOM rebuild on every keystroke.
+            this.controller.updateSetupDraft({ dailyBudget: (e.target as HTMLInputElement).value }, true);
+          },
         }),
         el("span", { className: "muted-text", text: "单位是美元，按各家公开价格估算，和实际账单会有出入。不填表示不限。" }),
       ),
@@ -563,6 +641,7 @@ export class HomeView {
           type: "button",
           className: "btn",
           text: "上一步",
+          focusKey: "setup:step3-prev",
           onClick: () => this.controller.setSetupStep(2),
         }),
         saveBtn,
@@ -618,6 +697,7 @@ export class HomeView {
           type: "button",
           className: "link-btn",
           text: "重新走一遍首次设置",
+          focusKey: "setup:restart",
           onClick: () => this.controller.restartSetupWizard(),
         }),
       ),
@@ -635,17 +715,19 @@ export class HomeView {
     const excludedDirs = Array.isArray(s.excluded_dirs) ? s.excluded_dirs : [];
     const priceTable = Array.isArray(s.price_table) ? s.price_table : [];
 
-    const manageKeyBtn = el("button", {
+    const manageKeyBtn = this.lockedButton("settings-open-key", "open", {
       type: "button",
       className: "btn",
       text: "管理 API 密钥",
-      onClick: () => void this.runBusyButton("settings-open-key", manageKeyBtn, () => this.controller.openKeyWindow()),
+      focusKey: "settings:open-key",
+      onClick: () => void this.runLocked("settings-open-key", "open", () => this.controller.openKeyWindow()),
     });
 
-    const clearAllBtn = el("button", {
+    const clearAllBtn = this.lockedButton("clear-all", "clear", {
       type: "button",
       className: "btn btn-danger",
       text: "清除全部监督记录",
+      focusKey: "settings:clear-all",
       onClick: async () => {
         const res = await showConfirmModal({
           message:
@@ -653,16 +735,18 @@ export class HomeView {
           confirmLabel: "确认清除全部记录",
           cancelLabel: "取消",
           danger: true,
+          triggerEl: clearAllBtn,
+          returnFocusKey: "settings:clear-all",
         });
         if (!res.confirmed) return;
-        await this.runBusyButton("clear-all", clearAllBtn, () => this.controller.clearAllRecords());
+        await this.runLocked("clear-all", "clear", () => this.controller.clearAllRecords());
       },
     });
 
     const priceDetails = el(
       "details",
       { className: "price-details" },
-      el("summary", { className: "link-summary", text: "调整估算用的价格" }),
+      el("summary", { className: "link-summary", text: "调整估算用的价格", focusKey: "settings:price-summary" }),
     );
     priceDetails.open = this.priceTableOpen;
     priceDetails.addEventListener("toggle", () => {
@@ -682,28 +766,57 @@ export class HomeView {
         ),
       );
       for (const row of priceTable) {
+        const inKey = `price:${row.model}:in`;
+        const outKey = `price:${row.model}:out`;
+        const rowCommitKey = `price-row:${row.model}`;
+        const serverIn = String(row.input_per_mtok);
+        const serverOut = String(row.output_per_mtok);
+
         const inInput = el("input", {
           type: "text",
           className: "text-input price-input",
-          value: String(row.input_per_mtok),
+          value: this.inputDrafts.has(inKey) ? this.inputDrafts.get(inKey)! : serverIn,
           ariaLabel: `${row.model} 输入价`,
-          attrs: { "data-focus-key": `price:${row.model}:in`, inputmode: "decimal" },
+          focusKey: inKey,
+          attrs: { inputmode: "decimal" },
+          onInput: () => {
+            this.inputDrafts.set(inKey, inInput.value);
+          },
         });
         const outInput = el("input", {
           type: "text",
           className: "text-input price-input",
-          value: String(row.output_per_mtok),
+          value: this.inputDrafts.has(outKey) ? this.inputDrafts.get(outKey)! : serverOut,
           ariaLabel: `${row.model} 输出价`,
-          attrs: { "data-focus-key": `price:${row.model}:out`, inputmode: "decimal" },
+          focusKey: outKey,
+          attrs: { inputmode: "decimal" },
+          onInput: () => {
+            this.inputDrafts.set(outKey, outInput.value);
+          },
         });
+
         const commitRow = async (): Promise<void> => {
-          if (inInput.value === String(row.input_per_mtok) && outInput.value === String(row.output_per_mtok)) return;
-          const ok = await this.controller.savePriceRow(row.model, inInput.value, outInput.value);
-          if (!ok && inInput.isConnected && outInput.isConnected) {
-            inInput.value = String(row.input_per_mtok);
-            outInput.value = String(row.output_per_mtok);
+          if (this.scheduler.isSuppressingBlur() || this.committingFields.has(rowCommitKey)) return;
+          const curIn = inInput.value;
+          const curOut = outInput.value;
+          if (curIn.trim() === serverIn && curOut.trim() === serverOut) {
+            this.inputDrafts.delete(inKey);
+            this.inputDrafts.delete(outKey);
+            return;
+          }
+          this.committingFields.add(rowCommitKey);
+          try {
+            const ok = await this.controller.savePriceRow(row.model, curIn, curOut);
+            if (this.inputDrafts.get(inKey) === curIn) this.inputDrafts.delete(inKey);
+            if (this.inputDrafts.get(outKey) === curOut) this.inputDrafts.delete(outKey);
+            if (!ok || curIn !== curIn.trim() || curOut !== curOut.trim()) {
+              this.requestRender();
+            }
+          } finally {
+            this.committingFields.delete(rowCommitKey);
           }
         };
+
         const onKey = (e: KeyboardEvent): void => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -715,22 +828,17 @@ export class HomeView {
         inInput.addEventListener("keydown", onKey);
         outInput.addEventListener("keydown", onKey);
 
-        const rowBox = el(
-          "div",
-          { className: "price-item" },
+        tableWrap.appendChild(
           el(
             "div",
-            { className: "price-row" },
-            el("span", { className: "price-model", text: row.model }),
-            inInput,
-            outInput,
+            { className: "price-item" },
+            el("div", { className: "price-row" }, el("span", { className: "price-model", text: row.model }), inInput, outInput),
+            row.known === false && row.note ? el("div", { className: "muted-text price-note", text: row.note }) : null,
+            state.fieldErrors[`price:${row.model}`]
+              ? el("div", { className: "field-error", text: state.fieldErrors[`price:${row.model}`] })
+              : null,
           ),
-          row.known === false && row.note ? el("div", { className: "muted-text price-note", text: row.note }) : null,
-          state.fieldErrors[`price:${row.model}`]
-            ? el("div", { className: "field-error", text: state.fieldErrors[`price:${row.model}`] })
-            : null,
         );
-        tableWrap.appendChild(rowBox);
       }
       priceDetails.appendChild(tableWrap);
     }
@@ -738,7 +846,6 @@ export class HomeView {
     return el(
       "div",
       { className: "settings-stack" },
-      // 1. 监督方
       el(
         "section",
         { className: "settings-group", attrs: { "data-anchor": "supervisors" } },
@@ -750,7 +857,6 @@ export class HomeView {
         state.openKeyError ? el("div", { className: "field-error", text: state.openKeyError }) : null,
       ),
 
-      // 2. 监督强度
       el(
         "section",
         { className: "settings-group" },
@@ -767,7 +873,7 @@ export class HomeView {
                 name: "settings-intensity",
                 value: opt.value,
                 checked: s.intensity === opt.value,
-                attrs: { "data-focus-key": `settings:intensity:${opt.value}` },
+                focusKey: `settings:intensity:${opt.value}`,
                 onChange: async (e) => {
                   const ok = await this.controller.saveSetting("intensity", { intensity: opt.value });
                   if (!ok) {
@@ -787,7 +893,6 @@ export class HomeView {
         state.fieldErrors["intensity"] ? el("div", { className: "field-error", text: state.fieldErrors["intensity"] }) : null,
       ),
 
-      // 3. 把结论带回 GPT
       el(
         "section",
         { className: "settings-group" },
@@ -827,7 +932,6 @@ export class HomeView {
         ),
       ),
 
-      // 4. 预算
       el(
         "section",
         { className: "settings-group", attrs: { "data-anchor": "budget" } },
@@ -861,7 +965,6 @@ export class HomeView {
         priceDetails,
       ),
 
-      // 5. 不监督的项目
       el(
         "section",
         { className: "settings-group" },
@@ -872,13 +975,16 @@ export class HomeView {
           async (nextDirs) => {
             await this.controller.saveSetting("excluded_dirs", { excluded_dirs: nextDirs });
           },
-          async (dir) => {
+          async (dir, triggerBtn) => {
             const res = await showConfirmModal({
               message: "之后这个目录下的对话会被监督。之前的内容默认不会补发。",
               checkboxLabel: "同时检查之前的对话",
               checkboxDefault: false,
               confirmLabel: "移除",
               cancelLabel: "取消",
+              triggerEl: triggerBtn,
+              returnFocusKey: triggerBtn.getAttribute("data-focus-key"),
+              fallbackFocusKey: "dir:add-btn:settings",
             });
             if (!res.confirmed) return;
             await this.controller.saveSetting("excluded_dirs", {
@@ -892,7 +998,6 @@ export class HomeView {
           : null,
       ),
 
-      // 6. 数据
       el(
         "section",
         { className: "settings-group" },
@@ -913,7 +1018,6 @@ export class HomeView {
         state.fieldErrors["clear_all"] ? el("div", { className: "field-error", text: state.fieldErrors["clear_all"] }) : null,
       ),
 
-      // 7. 后台运行
       el(
         "section",
         { className: "settings-group" },
@@ -944,7 +1048,7 @@ export class HomeView {
     const input = el("input", {
       type: "checkbox",
       checked,
-      attrs: { "data-focus-key": focusKey },
+      focusKey,
       onChange: () => void onToggle(input.checked, input),
     });
     return el(
@@ -967,26 +1071,47 @@ export class HomeView {
 
   private renderDeferredTextInput(
     label: string,
-    initialValue: string,
+    serverValue: string,
     placeholder: string,
     focusKey: string,
     onCommit: (value: string) => Promise<boolean>,
     error?: string,
   ): HTMLElement {
+    const currentValue = this.inputDrafts.has(focusKey) ? this.inputDrafts.get(focusKey)! : serverValue;
     const input = el("input", {
       type: "text",
       className: "text-input narrow-input",
-      value: initialValue,
+      value: currentValue,
       placeholder,
-      attrs: { "data-focus-key": focusKey, inputmode: "decimal" },
+      focusKey,
+      attrs: { inputmode: "decimal" },
+      onInput: () => {
+        this.inputDrafts.set(focusKey, input.value);
+      },
     });
+
     const commit = async (): Promise<void> => {
-      if (input.value.trim() === initialValue.trim()) return;
-      const ok = await onCommit(input.value);
-      if (!ok && input.isConnected) {
-        input.value = initialValue;
+      if (this.scheduler.isSuppressingBlur() || this.committingFields.has(focusKey)) return;
+      const raw = input.value;
+      if (raw.trim() === serverValue.trim()) {
+        this.inputDrafts.delete(focusKey);
+        return;
+      }
+      this.committingFields.add(focusKey);
+      try {
+        const ok = await onCommit(raw);
+        const cleared = this.inputDrafts.get(focusKey) === raw;
+        if (cleared) {
+          this.inputDrafts.delete(focusKey);
+        }
+        if (!ok || cleared) {
+          this.requestRender();
+        }
+      } finally {
+        this.committingFields.delete(focusKey);
       }
     };
+
     input.addEventListener("blur", () => void commit());
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -994,6 +1119,7 @@ export class HomeView {
         void commit();
       }
     });
+
     return el(
       "div",
       { className: "field-block" },
@@ -1006,26 +1132,21 @@ export class HomeView {
     dirs: string[],
     mode: "setup" | "settings",
     onAdd: (nextDirs: string[]) => void | Promise<void>,
-    onRemove: (dir: string) => Promise<void>,
+    onRemove: (dir: string, triggerBtn: HTMLButtonElement) => Promise<void>,
   ): HTMLElement {
     const box = el("div", { className: "excluded-dirs" });
     if (dirs.length > 0) {
       const list = el("ul", { className: "dir-list" });
-      for (const dir of dirs) {
-        list.appendChild(
-          el(
-            "li",
-            { className: "dir-row" },
-            el("span", { className: "dir-path", text: dir }),
-            el("button", {
-              type: "button",
-              className: "link-btn",
-              text: "移除",
-              onClick: () => void onRemove(dir),
-            }),
-          ),
-        );
-      }
+      dirs.forEach((dir, idx) => {
+        const removeBtn = el("button", {
+          type: "button",
+          className: "link-btn",
+          text: "移除",
+          focusKey: `dir:remove:${mode}:${idx}`,
+          onClick: () => void onRemove(dir, removeBtn),
+        });
+        list.appendChild(el("li", { className: "dir-row" }, el("span", { className: "dir-path", text: dir }), removeBtn));
+      });
       box.appendChild(list);
     }
 
@@ -1035,7 +1156,8 @@ export class HomeView {
         className: "text-input",
         value: this.dirDraft,
         placeholder: "例如 D:\\work\\secret",
-        attrs: { "data-focus-key": `add-dir:${mode}` },
+        ariaLabel: "要排除的目录路径",
+        focusKey: `add-dir:${mode}`,
         onInput: () => {
           this.dirDraft = input.value;
         },
@@ -1044,9 +1166,13 @@ export class HomeView {
             e.preventDefault();
             submitDir();
           } else if (e.key === "Escape") {
+            // Only cancel adding directory; do not close the enclosing settings overlay (#21).
+            e.preventDefault();
+            e.stopPropagation();
             this.addingDirMode = "none";
             this.dirDraft = "";
-            this.render(this.controller.getState());
+            this.requestRender();
+            this.container.querySelector<HTMLElement>(`[data-focus-key="dir:add-btn:${mode}"]`)?.focus();
           }
         },
       });
@@ -1063,15 +1189,23 @@ export class HomeView {
           "div",
           { className: "dir-add-row" },
           input,
-          el("button", { type: "button", className: "btn btn-primary", text: "添加", onClick: submitDir }),
+          el("button", {
+            type: "button",
+            className: "btn btn-primary",
+            text: "添加",
+            focusKey: `dir:confirm:${mode}`,
+            onClick: submitDir,
+          }),
           el("button", {
             type: "button",
             className: "btn",
             text: "取消",
+            focusKey: `dir:cancel:${mode}`,
             onClick: () => {
               this.addingDirMode = "none";
               this.dirDraft = "";
-              this.render(this.controller.getState());
+              this.requestRender();
+              this.container.querySelector<HTMLElement>(`[data-focus-key="dir:add-btn:${mode}"]`)?.focus();
             },
           }),
         ),
@@ -1085,10 +1219,11 @@ export class HomeView {
             type: "button",
             className: "btn",
             text: "添加目录",
+            focusKey: `dir:add-btn:${mode}`,
             onClick: () => {
               this.addingDirMode = mode;
               this.dirDraft = "";
-              this.render(this.controller.getState());
+              this.requestRender();
               const inp = this.container.querySelector<HTMLInputElement>(`[data-focus-key="add-dir:${mode}"]`);
               inp?.focus();
             },
@@ -1152,34 +1287,36 @@ export class HomeView {
       type: "button",
       className: "btn",
       text: "重新检查",
+      focusKey: "diag:recheck",
       disabled: vm.loading,
       onClick: () => {
         this.manualCopyText = null;
         void this.controller.loadDiagnostics();
       },
     });
-    if (vm.loading) setButtonBusy(recheckBtn, true);
+    applyButtonLockState(recheckBtn, vm.loading, vm.loading);
 
     const copyBtn = el("button", {
       type: "button",
       className: "btn",
       text: this.copiedFeedback ? "已复制" : "复制诊断信息",
+      focusKey: "diag:copy",
       disabled: vm.loading || !vm.copyText,
       onClick: async () => {
         const ok = await copyPlainText(vm.copyText);
         if (ok) {
           this.manualCopyText = null;
           this.copiedFeedback = true;
-          this.render(this.controller.getState());
+          this.requestRender();
           if (this.copiedTimer !== null) clearTimeout(this.copiedTimer);
           this.copiedTimer = setTimeout(() => {
             this.copiedTimer = null;
             this.copiedFeedback = false;
-            this.render(this.controller.getState());
+            this.requestRender();
           }, 2000);
         } else {
           this.manualCopyText = vm.copyText;
-          this.render(this.controller.getState());
+          this.requestRender();
         }
       },
     });
@@ -1199,6 +1336,8 @@ export class HomeView {
               className: "textarea-input mono-text",
               rows: 8,
               readOnly: true,
+              ariaLabel: "诊断信息",
+              focusKey: "diag:manual-copy",
               value: this.manualCopyText,
             }),
           )
@@ -1206,15 +1345,24 @@ export class HomeView {
     );
   }
 
-  private async runBusyButton<T>(key: string, btn: HTMLButtonElement, fn: () => Promise<T>): Promise<T | undefined> {
-    if (this.busyKeys.has(key)) return undefined;
-    this.busyKeys.add(key);
-    setButtonBusy(btn, true);
+  private lockedButton(
+    lockGroup: string,
+    buttonKey: string,
+    props: Parameters<typeof el<"button">>[1],
+  ): HTMLButtonElement {
+    const btn = el("button", props);
+    applyButtonLockState(btn, this.busy.isLocked(lockGroup), this.busy.isActiveButton(lockGroup, buttonKey));
+    return btn;
+  }
+
+  private async runLocked<T>(group: string, buttonKey: string, fn: () => Promise<T>): Promise<T | undefined> {
+    if (!this.busy.tryAcquire(group, buttonKey)) return undefined;
+    this.requestRender();
     try {
       return await fn();
     } finally {
-      this.busyKeys.delete(key);
-      if (btn.isConnected) setButtonBusy(btn, false);
+      this.busy.release(group);
+      this.requestRender();
     }
   }
 }

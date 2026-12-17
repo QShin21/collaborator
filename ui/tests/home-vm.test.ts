@@ -305,4 +305,64 @@ describe("Global page viewmodel and flows (10.7)", () => {
     h.controller.stop();
     h.bridge.dispose();
   });
+
+  it("retains original values and reports 没保存上 errors when saving settings fails (10.7)", async () => {
+    const h = setupHomeHarness();
+    const overview = loadFixture<HomeOverviewData>("home.overview");
+    const badValue = loadFixture<ToolResult<SettingsUpdateData>>("settings-update.bad-value");
+
+    h.setToolHandler((name, args, id) => {
+      if (name === "settings_update") {
+        const patch = args.patch as Record<string, unknown>;
+        if ("daily_budget_usd" in patch) {
+          h.replyTool(id, badValue);
+        } else {
+          h.replyTool(id, { ok: false, error: { code: "internal", message: "写入配置文件失败" } });
+        }
+      }
+    });
+
+    await h.controller.start();
+    h.channel.sendFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: overview },
+    });
+    await flushMicrotasks();
+
+    const origBudget = h.controller.getState().settings?.daily_budget_usd;
+    const origIntensity = h.controller.getState().settings?.intensity;
+    const origAutostart = h.controller.getState().settings?.autostart;
+
+    // 1. Bad daily_budget_usd value: fails with 没保存上 prefix and keeps original budget.
+    const budgetOk = await h.controller.saveSetting("daily_budget_usd", { daily_budget_usd: "-5" });
+    assert.equal(budgetOk, false);
+    assert.ok(h.controller.getState().fieldErrors["daily_budget_usd"]?.startsWith("没保存上："));
+    assert.equal(h.controller.getState().settings?.daily_budget_usd, origBudget);
+
+    // 2. Failed intensity save: keeps original intensity.
+    const intensityOk = await h.controller.saveSetting("intensity", { intensity: "deep" });
+    assert.equal(intensityOk, false);
+    assert.equal(h.controller.getState().fieldErrors["intensity"], "没保存上：写入配置文件失败");
+    assert.equal(h.controller.getState().settings?.intensity, origIntensity);
+
+    // 3. Failed autostart toggle: keeps original autostart.
+    const autostartOk = await h.controller.saveSetting("autostart", { autostart: !origAutostart });
+    assert.equal(autostartOk, false);
+    assert.equal(h.controller.getState().fieldErrors["autostart"], "没保存上：写入配置文件失败");
+    assert.equal(h.controller.getState().settings?.autostart, origAutostart);
+
+    // 4. Blank price cell: rejected locally without calling settings_update, keeps original prices.
+    const callsBeforePrice = h.toolCalls.length;
+    const priceOk = await h.controller.savePriceRow("claude-opus-5-5", "", "25");
+    assert.equal(priceOk, false);
+    assert.equal(h.toolCalls.length, callsBeforePrice);
+    assert.equal(
+      h.controller.getState().fieldErrors["price:claude-opus-5-5"],
+      "没保存上：价格要填大于或等于 0 的数字",
+    );
+
+    h.controller.stop();
+    h.bridge.dispose();
+  });
 });

@@ -81,6 +81,8 @@ export class PanelController {
   private pollTimer: unknown = null;
   private pollInFlight = false;
   private pausedForHidden = false;
+  private pendingRefreshGen: number | null = null;
+  private refreshWaiters: Array<() => void> = [];
 
   private unsubToolResult: (() => void) | null = null;
   private unsubToolCancelled: (() => void) | null = null;
@@ -165,6 +167,7 @@ export class PanelController {
   stop(): void {
     this.stopped = true;
     this.generation++;
+    this.resolveRefreshWaiters();
     this.clearFallbackTimer();
     this.clearPollTimer();
     if (this.unsubToolResult) {
@@ -208,11 +211,38 @@ export class PanelController {
    * in-flight long-poll from an older generation (5.2).
    */
   refreshNow(): void {
-    if (this.stopped || this.bridge.isTornDown || this.phase !== "ready" || !this.token) return;
+    if (this.stopped || this.bridge.isTornDown || this.phase !== "ready" || !this.token) {
+      this.resolveRefreshWaiters();
+      return;
+    }
     this.clearPollTimer();
     this.generation++;
     this.pausedForHidden = false;
+    this.pendingRefreshGen = this.generation;
     void this.runPoll(this.generation, 0, false);
+  }
+
+  /**
+   * Resolves once the currently pending refreshNow() snapshot fetch completes (Rework #2).
+   */
+  whenRefreshed(): Promise<void> {
+    if (this.pendingRefreshGen === null) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.refreshWaiters.push(resolve);
+    });
+  }
+
+  private resolveRefreshWaiters(gen?: number): void {
+    if (gen !== undefined && this.pendingRefreshGen !== null && gen < this.pendingRefreshGen) {
+      return;
+    }
+    this.pendingRefreshGen = null;
+    if (this.refreshWaiters.length === 0) return;
+    const list = this.refreshWaiters;
+    this.refreshWaiters = [];
+    for (const resolve of list) resolve();
   }
 
   async withToken<T extends object>(
@@ -263,6 +293,7 @@ export class PanelController {
 
   private resetForReload(): void {
     this.generation++;
+    this.resolveRefreshWaiters();
     this.clearFallbackTimer();
     this.clearPollTimer();
     this.token = null;
@@ -381,6 +412,7 @@ export class PanelController {
     this.generation++;
     this.updateSnapshot(snapshot);
     this.emit();
+    this.resolveRefreshWaiters();
     this.maybeCheckHooks(false);
     this.scheduleNextPoll(this.generation, POLL_WAIT_MS, true);
   }
@@ -400,6 +432,7 @@ export class PanelController {
     this.clearFallbackTimer();
     this.clearPollTimer();
     this.generation++;
+    this.resolveRefreshWaiters();
     this.phase = phase;
     this.errorMessage = message;
     this.emit();
@@ -444,10 +477,14 @@ export class PanelController {
   }
 
   private async runPoll(gen: number, waitMs: number, includeVersion: boolean): Promise<void> {
-    if (this.stopped || this.bridge.isTornDown || this.phase !== "ready" || !this.token) return;
+    if (this.stopped || this.bridge.isTornDown || this.phase !== "ready" || !this.token) {
+      this.resolveRefreshWaiters(gen);
+      return;
+    }
     if (gen !== this.generation) return;
     if (this.isHidden()) {
       this.pausedForHidden = true;
+      this.resolveRefreshWaiters(gen);
       return;
     }
 
@@ -468,6 +505,7 @@ export class PanelController {
       if (gen !== this.generation || this.stopped || this.bridge.isTornDown) return;
       if (!recovered || !this.token) {
         this.pollInFlight = false;
+        this.resolveRefreshWaiters(gen);
         return;
       }
       res = await this.api.snapshot(this.token, { wait_ms: 0 });
@@ -495,9 +533,12 @@ export class PanelController {
         this.emit();
         this.maybeCheckHooks(false);
       }
+      this.resolveRefreshWaiters(gen);
       this.scheduleNextPoll(gen, POLL_WAIT_MS, true);
       return;
     }
+
+    this.resolveRefreshWaiters(gen);
 
     if (res.error.code === "worker_unavailable") {
       this.enterTerminalPhase("worker_unavailable", res.error.message);
@@ -536,6 +577,9 @@ export class PanelController {
       this.pausedForHidden = false;
       this.clearPollTimer();
       this.generation++;
+      if (this.pendingRefreshGen !== null) {
+        this.pendingRefreshGen = this.generation;
+      }
       void this.runPoll(this.generation, 0, true);
     }
     this.maybeCheckHooks(true);

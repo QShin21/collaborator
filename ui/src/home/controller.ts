@@ -17,6 +17,8 @@ import {
   connectionKeyOf,
   defaultTab,
   formatSaveError,
+  seedWizardDraftsFromSettings,
+  validatePricePair,
   type HomeTab,
   type SeatModelsState,
 } from "./viewmodel";
@@ -48,7 +50,7 @@ export interface HomeControllerState {
   seatCardErrors: Record<number, string>;
   collapsedConsentSeats: Record<number, boolean>;
   fieldErrors: Record<string, string>;
-  savedToastVisible: boolean;
+  toastMessage: string | null;
   openKeyError: string | null;
   diagnosticsLoading: boolean;
   diagnosticsResult: ToolResult<HealthData> | null;
@@ -82,6 +84,8 @@ export class HomeController {
   private pollTimer: unknown = null;
   private toastTimer: unknown = null;
   private pollInFlight = false;
+  private settingsGeneration = 0;
+  private settingsWritesInFlight = 0;
   private unsubToolResult: (() => void) | null = null;
   private unsubToolCancelled: (() => void) | null = null;
   private unsubTeardown: (() => void) | null = null;
@@ -121,7 +125,7 @@ export class HomeController {
       seatCardErrors: {},
       collapsedConsentSeats: {},
       fieldErrors: {},
-      savedToastVisible: false,
+      toastMessage: null,
       openKeyError: null,
       diagnosticsLoading: false,
       diagnosticsResult: null,
@@ -233,7 +237,15 @@ export class HomeController {
   }
 
   restartSetupWizard(): void {
+    // Re-seed all wizard draft fields from current settings so saved excluded_dirs etc. are preserved (#6).
+    const seeded = seedWizardDraftsFromSettings(this.state.settings);
     this.state.setupStep = 1;
+    this.state.setupIncludeExisting = seeded.includeExisting;
+    this.state.setupExcludedDirs = seeded.excludedDirs;
+    this.state.setupIntensity = seeded.intensity;
+    this.state.setupDailyBudget = seeded.dailyBudget;
+    this.state.setupAutoRelay = seeded.autoRelay;
+    this.state.setupAutoGate = seeded.autoGate;
     this.state.setupConsentChecked = false;
     this.state.setupStep3Error = null;
     this.emit();
@@ -251,15 +263,18 @@ export class HomeController {
     }
   }
 
-  updateSetupDraft(patch: {
-    includeExisting?: boolean;
-    excludedDirs?: string[];
-    consentChecked?: boolean;
-    intensity?: string;
-    dailyBudget?: string;
-    autoRelay?: boolean;
-    autoGate?: boolean;
-  }): void {
+  updateSetupDraft(
+    patch: {
+      includeExisting?: boolean;
+      excludedDirs?: string[];
+      consentChecked?: boolean;
+      intensity?: string;
+      dailyBudget?: string;
+      autoRelay?: boolean;
+      autoGate?: boolean;
+    },
+    silent = false,
+  ): void {
     if (patch.includeExisting !== undefined) this.state.setupIncludeExisting = patch.includeExisting;
     if (patch.excludedDirs !== undefined) this.state.setupExcludedDirs = patch.excludedDirs;
     if (patch.consentChecked !== undefined) this.state.setupConsentChecked = patch.consentChecked;
@@ -267,7 +282,9 @@ export class HomeController {
     if (patch.dailyBudget !== undefined) this.state.setupDailyBudget = patch.dailyBudget;
     if (patch.autoRelay !== undefined) this.state.setupAutoRelay = patch.autoRelay;
     if (patch.autoGate !== undefined) this.state.setupAutoGate = patch.autoGate;
-    this.emit();
+    if (!silent) {
+      this.emit();
+    }
   }
 
   async submitSetupStep3(): Promise<boolean> {
@@ -286,13 +303,17 @@ export class HomeController {
       auto_gate: this.state.setupAutoGate,
     };
 
+    this.settingsGeneration++;
+    this.settingsWritesInFlight++;
     const res = await this.api.settingsUpdate(patch);
+    this.settingsWritesInFlight = Math.max(0, this.settingsWritesInFlight - 1);
     if (this.stopped) return false;
     if (!res.ok) {
       this.state.setupStep3Error = formatSaveError(res.error.message);
       this.emit();
       return false;
     }
+    this.settingsGeneration++;
     if (res.settings) {
       this.adoptSettings(res.settings);
     }
@@ -378,9 +399,13 @@ export class HomeController {
         const entry: { seat: number; fast_model?: string; strong_model?: string } = { seat };
         if (nextFast) entry.fast_model = nextFast;
         if (nextStrong) entry.strong_model = nextStrong;
+        this.settingsGeneration++;
+        this.settingsWritesInFlight++;
         const saveRes = await this.api.settingsUpdate({ supervisors: [entry] });
+        this.settingsWritesInFlight = Math.max(0, this.settingsWritesInFlight - 1);
         if (this.stopped) return;
         if (saveRes.ok && saveRes.settings) {
+          this.settingsGeneration++;
           delete this.state.seatCardErrors[seat];
           this.adoptSettings(saveRes.settings);
           this.emit();
@@ -392,8 +417,16 @@ export class HomeController {
     }
   }
 
-  async ensureSeatModelsForDropdown(seat: number): Promise<void> {
-    await this.probeSeatModels(seat, { force: false, autoRecommend: false });
+  async ensureSeatModelsForDropdown(seat: number, opts: { allowRetry?: boolean } = {}): Promise<void> {
+    const sup = this.findSupervisor(seat);
+    if (!sup) return;
+    const key = connectionKeyOf(sup);
+    const existing = this.state.seatModels[seat];
+    // Never auto-retry on focus after failure; require explicit user retry or click (#7).
+    if (existing && existing.connectionKey === key && existing.phase === "error" && !opts.allowRetry) {
+      return;
+    }
+    await this.probeSeatModels(seat, { force: Boolean(opts.allowRetry), autoRecommend: false });
   }
 
   async saveSupervisorModel(
@@ -407,18 +440,22 @@ export class HomeController {
       seat,
       [field]: modelId || null,
     };
+    this.settingsGeneration++;
+    this.settingsWritesInFlight++;
     const res = await this.api.settingsUpdate({ supervisors: [entry] });
+    this.settingsWritesInFlight = Math.max(0, this.settingsWritesInFlight - 1);
     if (this.stopped) return false;
     if (!res.ok) {
       this.state.seatCardErrors[seat] = res.error.message;
       this.emit();
       return false;
     }
+    this.settingsGeneration++;
     if (res.settings) {
       this.adoptSettings(res.settings);
     }
     if (res.saved && this.state.activeTab === "settings") {
-      this.showSavedToast();
+      this.showToast("已保存");
     }
     this.emit();
     return true;
@@ -427,19 +464,23 @@ export class HomeController {
   async consentSeat(seat: number): Promise<boolean> {
     delete this.state.seatCardErrors[seat];
     this.emit();
+    this.settingsGeneration++;
+    this.settingsWritesInFlight++;
     const res = await this.api.settingsUpdate({ consent_seat: seat });
+    this.settingsWritesInFlight = Math.max(0, this.settingsWritesInFlight - 1);
     if (this.stopped) return false;
     if (!res.ok) {
       this.state.seatCardErrors[seat] = formatSaveError(res.error.message);
       this.emit();
       return false;
     }
+    this.settingsGeneration++;
     delete this.state.collapsedConsentSeats[seat];
     if (res.settings) {
       this.adoptSettings(res.settings);
     }
     if (res.saved) {
-      this.showSavedToast();
+      this.showToast("已保存");
     }
     this.emit();
     return true;
@@ -453,33 +494,36 @@ export class HomeController {
   async saveSetting(fieldKey: string, patch: SettingsPatch): Promise<boolean> {
     delete this.state.fieldErrors[fieldKey];
     this.emit();
+    this.settingsGeneration++;
+    this.settingsWritesInFlight++;
     const res = await this.api.settingsUpdate(patch);
+    this.settingsWritesInFlight = Math.max(0, this.settingsWritesInFlight - 1);
     if (this.stopped) return false;
     if (!res.ok) {
       this.state.fieldErrors[fieldKey] = formatSaveError(res.error.message);
       this.emit();
       return false;
     }
+    this.settingsGeneration++;
     if (res.settings) {
       this.adoptSettings(res.settings);
     }
     if (res.saved) {
-      this.showSavedToast();
+      this.showToast("已保存");
     }
     this.emit();
     return true;
   }
 
   async savePriceRow(model: string, inputStr: string, outputStr: string): Promise<boolean> {
-    const inputVal = Number(inputStr.trim());
-    const outputVal = Number(outputStr.trim());
-    if (!Number.isFinite(inputVal) || inputVal < 0 || !Number.isFinite(outputVal) || outputVal < 0) {
-      this.state.fieldErrors[`price:${model}`] = "没保存上：价格要填大于或等于 0 的数字";
+    const validated = validatePricePair(inputStr, outputStr);
+    if (!validated.ok) {
+      this.state.fieldErrors[`price:${model}`] = validated.error;
       this.emit();
       return false;
     }
     const existing: PriceOverride[] = Array.isArray(this.state.settings?.prices) ? this.state.settings.prices : [];
-    const nextPrices = buildPriceOverrides(existing, model, inputVal, outputVal);
+    const nextPrices = buildPriceOverrides(existing, model, validated.input, validated.output);
     return this.saveSetting(`price:${model}`, { prices: nextPrices });
   }
 
@@ -494,7 +538,7 @@ export class HomeController {
       return false;
     }
     this.state.threads = [];
-    this.showSavedToast();
+    this.showToast("已清除");
     this.emit();
     return true;
   }
@@ -568,15 +612,15 @@ export class HomeController {
     const setupComplete = Boolean(res.setup_complete ?? settings?.setup_complete);
     this.state.setupComplete = setupComplete;
     if (settings) {
+      this.settingsGeneration++;
       this.adoptSettings(settings);
-      // Seed wizard step 3 defaults from current settings.
-      this.state.setupIntensity = settings.intensity || "standard";
-      this.state.setupAutoRelay = settings.auto_relay ?? true;
-      this.state.setupAutoGate = settings.auto_gate ?? false;
-      this.state.setupDailyBudget =
-        typeof settings.daily_budget_usd === "number" ? String(settings.daily_budget_usd) : "";
-      this.state.setupExcludedDirs = Array.isArray(settings.excluded_dirs) ? [...settings.excluded_dirs] : [];
-      this.state.setupIncludeExisting = Boolean(settings.consent?.include_existing_threads);
+      const seeded = seedWizardDraftsFromSettings(settings);
+      this.state.setupIntensity = seeded.intensity;
+      this.state.setupAutoRelay = seeded.autoRelay;
+      this.state.setupAutoGate = seeded.autoGate;
+      this.state.setupDailyBudget = seeded.dailyBudget;
+      this.state.setupExcludedDirs = seeded.excludedDirs;
+      this.state.setupIncludeExisting = seeded.includeExisting;
     }
 
     if (preferredTab) {
@@ -660,11 +704,14 @@ export class HomeController {
         this.clearPollTimer();
         return;
       }
-      if (this.pollInFlight) return;
+      if (this.pollInFlight || this.settingsWritesInFlight > 0) return;
       this.pollInFlight = true;
+      const gen = this.settingsGeneration;
       void this.api.settingsRead().then((res) => {
         this.pollInFlight = false;
-        if (this.stopped || !res.ok || !res.settings) return;
+        // Discard stale settings_read that raced with a newer save (#16).
+        if (this.stopped || gen !== this.settingsGeneration || this.settingsWritesInFlight > 0) return;
+        if (!res.ok || !res.settings) return;
         const prevSig = JSON.stringify(this.state.settings?.supervisors ?? []);
         const nextSig = JSON.stringify(res.settings.supervisors ?? []);
         const setupChanged = Boolean(this.state.settings?.setup_complete) !== Boolean(res.settings.setup_complete);
@@ -677,12 +724,12 @@ export class HomeController {
     }, SETTINGS_POLL_MS);
   }
 
-  private showSavedToast(): void {
+  private showToast(message: string): void {
     this.clearToastTimer();
-    this.state.savedToastVisible = true;
+    this.state.toastMessage = message;
     this.toastTimer = this.clock.setTimeout(() => {
       this.toastTimer = null;
-      this.state.savedToastVisible = false;
+      this.state.toastMessage = null;
       this.emit();
     }, SAVED_TOAST_MS);
   }

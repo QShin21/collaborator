@@ -869,13 +869,9 @@
   margin-top: 6px;
 }
 
-/* Settings/Diagnostics Overlay (7.14) */
+/* Settings/Diagnostics Overlay (7.14 & Rework #17: normal document flow so host iframe grows to fit) */
 .panel-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 120;
-  display: flex;
-  flex-direction: column;
+  width: 100%;
   background: var(--ui-bg-primary);
   padding-top: var(--safe-top);
   padding-right: var(--safe-right);
@@ -884,13 +880,15 @@
 }
 
 .overlay-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 10px 14px;
   border-bottom: var(--ui-border-w) solid var(--ui-border-secondary);
   background: var(--ui-bg-primary);
-  flex-shrink: 0;
 }
 
 .overlay-back-btn {
@@ -914,7 +912,5 @@
 }
 
 .overlay-body {
-  flex: 1;
-  overflow-y: auto;
   overflow-x: hidden;
 }

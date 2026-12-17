@@ -9,7 +9,9 @@ import {
   type PanelControllerState,
   type VisibilitySource,
 } from "../src/panel/controller";
-import type { OpenThreadData, PanelSnapshot } from "../src/types";
+import { ReviewStore } from "../src/panel/review-cache";
+import { buildReviewDetailViewModel } from "../src/panel/viewmodel";
+import type { OpenThreadData, PanelSnapshot, ReviewDetailData } from "../src/types";
 import { FakeClock, FakeHostChannel, flushMicrotasks, loadFixture, type RpcMessage } from "./helpers";
 
 class FakeVisibility implements VisibilitySource {
@@ -426,6 +428,170 @@ describe("Delivery ordering and capability flags (10.5)", () => {
 
     const sent = await h.bridge.sendMessage(exactText, true);
     assert.equal(sent, true);
+
+    h.controller.stop();
+    h.bridge.dispose();
+  });
+
+  it("sends ui/message before decide (send & draft) and skips decide when ui/message fails (10.5)", async () => {
+    const h = setupPanelHarness({ supportsDraft: true });
+    const openFixture = loadFixture<OpenThreadData>("open.thread");
+    const previewFixture = loadFixture<{ ok: true; text: string }>("decide.preview");
+    const exactText = previewFixture.text;
+    assert.ok(exactText.length > 0);
+
+    await h.controller.start();
+    h.channel.sendFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: openFixture },
+    });
+    await flushMicrotasks();
+
+    // 1. Failure in ui/message must NOT call decide.
+    const callsBeforeFail = h.toolCalls.length;
+    h.setMessageHandler((_params, id) => {
+      h.channel.sendFromHost({ jsonrpc: "2.0", id, result: { isError: true } });
+    });
+    const failedOutcome = await h.controller.sendAndCommit(exactText, true, (token) =>
+      h.controller.api.decide(token, { id: 1, how: "send", choice: 0 }),
+    );
+    assert.equal(failedOutcome.ok, false);
+    if (!failedOutcome.ok) {
+      assert.equal(failedOutcome.stage, "message");
+      assert.equal(failedOutcome.message, "没能发出去，请重试。");
+    }
+    assert.equal(h.toolCalls.length, callsBeforeFail);
+
+    // 2. Success (how: "send") sends ui/message first with send: true, then calls decide(how: "send").
+    const sendSeq: string[] = [];
+    h.setMessageHandler((params, id) => {
+      sendSeq.push("ui/message");
+      const content = params.content as Array<{ text: string }>;
+      assert.equal(content[0].text, exactText);
+      assert.deepEqual(params._meta, { "openai/message": { target: "active", send: true } });
+      h.channel.sendFromHost({ jsonrpc: "2.0", id, result: {} });
+    });
+    h.setToolHandler((name, args, id) => {
+      if (name === "decide") {
+        sendSeq.push(`decide:${String(args.how)}`);
+        assert.equal(args.id, 1);
+        assert.equal(args.choice, 0);
+        h.replyTool(id, { ok: true, status: "sent", text: exactText });
+      }
+    });
+    const sendOutcome = await h.controller.sendAndCommit(exactText, true, (token) =>
+      h.controller.api.decide(token, { id: 1, how: "send", choice: 0 }),
+    );
+    assert.equal(sendOutcome.ok, true);
+    assert.deepEqual(sendSeq, ["ui/message", "decide:send"]);
+
+    // 3. Success (how: "draft") sends ui/message first with send: false, then calls decide(how: "draft").
+    const draftSeq: string[] = [];
+    h.setMessageHandler((params, id) => {
+      draftSeq.push("ui/message");
+      const content = params.content as Array<{ text: string }>;
+      assert.equal(content[0].text, exactText);
+      assert.deepEqual(params._meta, { "openai/message": { target: "active", send: false } });
+      h.channel.sendFromHost({ jsonrpc: "2.0", id, result: {} });
+    });
+    h.setToolHandler((name, args, id) => {
+      if (name === "decide") {
+        draftSeq.push(`decide:${String(args.how)}`);
+        assert.equal(args.id, 1);
+        assert.equal(args.choice, 1);
+        h.replyTool(id, loadFixture("decide.draft"));
+      }
+    });
+    const draftOutcome = await h.controller.sendAndCommit(exactText, false, (token) =>
+      h.controller.api.decide(token, { id: 1, how: "draft", choice: 1 }),
+    );
+    assert.equal(draftOutcome.ok, true);
+    assert.deepEqual(draftSeq, ["ui/message", "decide:draft"]);
+
+    h.controller.stop();
+    h.bridge.dispose();
+  });
+});
+
+describe("Resynthesize flow and refresh hold (10.6 & Rework #2, #8)", () => {
+  it("calls convene(resynthesize), holds whenRefreshed until snapshot returns, and invalidates stale side-by-side detail", async () => {
+    const h = setupPanelHarness();
+    const sideBySideSnap = structuredClone(loadFixture<PanelSnapshot>("panel.synthesis-failed"));
+    const sideBySideDetail = loadFixture<ReviewDetailData>("review-detail.side-by-side");
+    const reviewDetail = loadFixture<ReviewDetailData>("review-detail.review");
+    const roundId = sideBySideSnap.reviews?.items?.[0]?.id ?? 1;
+
+    await h.controller.start();
+    h.channel.sendFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { structuredContent: { ok: true, token: "tok-resynth", snapshot: sideBySideSnap } },
+    });
+    await flushMicrotasks();
+
+    // Expand round and cache initial synthesis_failed detail.
+    const store = new ReviewStore();
+    store.syncWithSnapshot(sideBySideSnap.reviews?.count ?? 1, sideBySideSnap.reviews?.items ?? []);
+    assert.equal(store.openRow(roundId, true), true);
+    store.finishFetchSuccess(roundId, sideBySideDetail, true);
+    const beforeVm = buildReviewDetailViewModel(store.getDetail(roundId)!);
+    assert.equal(beforeVm.kind, "review");
+    if (beforeVm.kind === "review") {
+      assert.equal(beforeVm.sideBySide, true);
+    }
+
+    // Trigger resynthesize through PanelController.withToken(..., { mutates: true }).
+    const actP = h.controller.withToken(
+      (token) => h.controller.api.convene(token, { what: "resynthesize", round_id: roundId }),
+      { mutates: true },
+    );
+    await flushMicrotasks();
+    const conveneCall = h.toolCalls[h.toolCalls.length - 1];
+    assert.equal(conveneCall.name, "convene");
+    assert.deepEqual(conveneCall.args, { token: "tok-resynth", what: "resynthesize", round_id: roundId });
+
+    h.replyTool(conveneCall.id, { ok: true, round_id: roundId });
+    const res = await actP;
+    assert.equal(res.ok, true);
+
+    // whenRefreshed() must stay pending until the follow-up snapshot(wait_ms: 0) completes (#2).
+    let refreshed = false;
+    const waitP = h.controller.whenRefreshed().then(() => {
+      refreshed = true;
+    });
+    await flushMicrotasks();
+    assert.equal(refreshed, false);
+
+    const refreshCall = h.toolCalls[h.toolCalls.length - 1];
+    assert.equal(refreshCall.name, "snapshot");
+    assert.equal(refreshCall.args.wait_ms, 0);
+
+    // Backend transitions row directly from synthesis_failed -> done (no running state).
+    const doneSnap = structuredClone(sideBySideSnap);
+    doneSnap.version = (doneSnap.version ?? 1) + 1;
+    if (doneSnap.reviews?.items?.[0]) {
+      doneSnap.reviews.items[0].status = "done";
+      doneSnap.reviews.items[0].summary = "偏离目标 · 已综合";
+      doneSnap.reviews.items[0].finished_ms = 1_797_445_400_000;
+    }
+    h.replyTool(refreshCall.id, { ok: true, snapshot: doneSnap });
+    await waitP;
+    assert.equal(refreshed, true);
+
+    // ReviewStore invalidates cached side-by-side detail and returns roundId for immediate refetch (#8).
+    const toRefetch = store.syncWithSnapshot(doneSnap.reviews?.count ?? 1, doneSnap.reviews?.items ?? []);
+    assert.deepEqual(toRefetch, [roundId]);
+    assert.equal(store.getDetail(roundId), undefined);
+
+    // Refetch returns synthesized review detail.
+    store.finishFetchSuccess(roundId, reviewDetail, true);
+    const afterVm = buildReviewDetailViewModel(store.getDetail(roundId)!);
+    assert.equal(afterVm.kind, "review");
+    if (afterVm.kind === "review") {
+      assert.equal(afterVm.sideBySide, false);
+      assert.equal(afterVm.conclusionHeading, "评审结论");
+    }
 
     h.controller.stop();
     h.bridge.dispose();

@@ -79,10 +79,50 @@ export interface SupervisorCardVM {
   strongModel: string;
   modelOptions: ModelOptionVM[];
   modelsLoading: boolean;
+  modelsError: string | null;
   needsConsent: boolean;
   oldHostText: string;
   newHostText: string;
   cardError: string | null;
+}
+
+export interface WizardDraftValues {
+  includeExisting: boolean;
+  excludedDirs: string[];
+  intensity: string;
+  dailyBudget: string;
+  autoRelay: boolean;
+  autoGate: boolean;
+}
+
+export function seedWizardDraftsFromSettings(settings: SettingsView | null | undefined): WizardDraftValues {
+  return {
+    includeExisting: Boolean(settings?.consent?.include_existing_threads),
+    excludedDirs: Array.isArray(settings?.excluded_dirs) ? [...settings.excluded_dirs] : [],
+    intensity: settings?.intensity || "standard",
+    dailyBudget: typeof settings?.daily_budget_usd === "number" ? String(settings.daily_budget_usd) : "",
+    autoRelay: settings?.auto_relay ?? true,
+    autoGate: settings?.auto_gate ?? false,
+  };
+}
+
+export const INVALID_PRICE_ERROR = "没保存上：价格要填大于或等于 0 的数字";
+
+export function validatePricePair(
+  inputStr: string,
+  outputStr: string,
+): { ok: true; input: number; output: number } | { ok: false; error: string } {
+  const inTrim = inputStr.trim();
+  const outTrim = outputStr.trim();
+  if (inTrim === "" || outTrim === "") {
+    return { ok: false, error: INVALID_PRICE_ERROR };
+  }
+  const input = Number(inTrim);
+  const output = Number(outTrim);
+  if (!Number.isFinite(input) || input < 0 || !Number.isFinite(output) || output < 0) {
+    return { ok: false, error: INVALID_PRICE_ERROR };
+  }
+  return { ok: true, input, output };
 }
 
 export function visibleTabs(setupComplete: boolean, allowDiagnosticsBeforeSetup = false): HomeTab[] {
@@ -138,8 +178,9 @@ export function buildSupervisorCardVM(
   const seatLabel = `监督方 ${s.seat}`;
   const kindLabel = s.kind_label ?? "";
   const hasDistinctName = Boolean(s.name && s.name.trim() && s.name.trim() !== seatLabel);
+  // Avoid nested parentheses like 监督方 1 · Claude（Anthropic（Claude）） (Rework #23).
   const title = hasDistinctName
-    ? `${seatLabel} · ${s.name}${kindLabel ? `（${kindLabel}）` : ""}`
+    ? `${seatLabel} · ${s.name}${kindLabel ? ` · ${kindLabel}` : ""}`
     : `${seatLabel}${kindLabel ? ` · ${kindLabel}` : ""}`;
 
   const hostLine = s.shares_seat1_connection
@@ -204,6 +245,7 @@ export function buildSupervisorCardVM(
     strongModel,
     modelOptions,
     modelsLoading: runtime?.phase === "testing",
+    modelsError: showModelSelects && runtime?.phase === "error" ? runtime.errorText || "连接失败" : null,
     needsConsent,
     oldHostText: s.consented_host && s.consented_host.trim() ? s.consented_host : "（新增的监督方）",
     newHostText: s.host ?? "",

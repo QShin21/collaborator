@@ -22,13 +22,16 @@ export interface ElementProps {
   max?: string;
   step?: string;
   ariaLabel?: string;
+  ariaLabelledby?: string;
   ariaExpanded?: string;
   ariaHaspopup?: string;
   ariaHidden?: string;
   ariaLive?: string;
   ariaModal?: string;
+  focusKey?: string;
   attrs?: Record<string, string>;
   onClick?: (e: MouseEvent) => void;
+  onMouseDown?: (e: MouseEvent) => void;
   onChange?: (e: Event) => void;
   onInput?: (e: Event) => void;
   onFocus?: (e: FocusEvent) => void;
@@ -50,11 +53,13 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     if (props.role) node.setAttribute("role", props.role);
     if (props.tabIndex !== undefined) node.tabIndex = props.tabIndex;
     if (props.ariaLabel) node.setAttribute("aria-label", props.ariaLabel);
+    if (props.ariaLabelledby) node.setAttribute("aria-labelledby", props.ariaLabelledby);
     if (props.ariaExpanded !== undefined) node.setAttribute("aria-expanded", props.ariaExpanded);
     if (props.ariaHaspopup) node.setAttribute("aria-haspopup", props.ariaHaspopup);
     if (props.ariaHidden !== undefined) node.setAttribute("aria-hidden", props.ariaHidden);
     if (props.ariaLive) node.setAttribute("aria-live", props.ariaLive);
     if (props.ariaModal) node.setAttribute("aria-modal", props.ariaModal);
+    if (props.focusKey) node.setAttribute("data-focus-key", props.focusKey);
     if (props.type && "type" in node) (node as HTMLButtonElement | HTMLInputElement).type = props.type;
     if (props.value !== undefined && "value" in node) (node as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value = props.value;
     if (props.placeholder !== undefined && "placeholder" in node) (node as HTMLInputElement | HTMLTextAreaElement).placeholder = props.placeholder;
@@ -74,6 +79,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(
     }
     const target = node as HTMLElement;
     if (props.onClick) target.addEventListener("click", props.onClick);
+    if (props.onMouseDown) target.addEventListener("mousedown", props.onMouseDown);
     if (props.onChange) target.addEventListener("change", props.onChange);
     if (props.onInput) target.addEventListener("input", props.onInput);
     if (props.onFocus) target.addEventListener("focus", props.onFocus);
@@ -235,6 +241,22 @@ export function setButtonBusy(btn: HTMLButtonElement, busy: boolean): void {
   }
 }
 
+export function applyButtonLockState(btn: HTMLButtonElement, locked: boolean, showSpinner: boolean): void {
+  if (locked) {
+    btn.disabled = true;
+  }
+  const existing = btn.querySelector(":scope > .spinner");
+  if (showSpinner) {
+    btn.classList.add("is-busy");
+    if (!existing) {
+      btn.insertBefore(spinnerEl(), btn.firstChild);
+    }
+  } else {
+    btn.classList.remove("is-busy");
+    if (existing) existing.remove();
+  }
+}
+
 export interface ConfirmModalOptions {
   message: string;
   confirmLabel: string;
@@ -242,6 +264,9 @@ export interface ConfirmModalOptions {
   danger?: boolean;
   checkboxLabel?: string;
   checkboxDefault?: boolean;
+  triggerEl?: HTMLElement | null;
+  returnFocusKey?: string | null;
+  fallbackFocusKey?: string | null;
 }
 
 export interface ConfirmModalResult {
@@ -249,23 +274,70 @@ export interface ConfirmModalResult {
   checked: boolean;
 }
 
+export function computeModalTop(
+  triggerTop: number | null,
+  dialogHeight: number,
+  pageHeight: number,
+  margin = 12,
+): { top: number; requiredPageHeight: number } {
+  const requiredPageHeight = Math.max(pageHeight, dialogHeight + margin * 2);
+  const maxTop = Math.max(margin, requiredPageHeight - dialogHeight - margin);
+  const desired = triggerTop !== null && Number.isFinite(triggerTop) ? triggerTop : margin;
+  const top = Math.max(margin, Math.min(desired, maxTop));
+  return { top, requiredPageHeight };
+}
+
+let modalSeq = 0;
+
 /**
  * Custom accessible confirmation dialog (replaces window.confirm which is disallowed in sandbox).
- * Focus defaults to the cancel button, Tab is trapped inside, and Esc cancels (contract 8).
+ * Positions near the triggering control inside full-document backdrop, expands short pages so the
+ * host iframe grows to fit, traps Tab, focuses Cancel by default, and returns focus cleanly (#18, #19, #20).
  */
 export function showConfirmModal(opts: ConfirmModalOptions): Promise<ConfirmModalResult> {
   return new Promise((resolve) => {
-    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const triggerEl = opts.triggerEl ?? activeEl;
+    const returnKey = opts.returnFocusKey ?? triggerEl?.getAttribute("data-focus-key") ?? activeEl?.getAttribute("data-focus-key") ?? null;
+    const fallbackKey = opts.fallbackFocusKey ?? null;
+    const prevBodyMinHeight = document.body.style.minHeight;
     let checkboxInput: HTMLInputElement | null = null;
+
+    const triggerTop =
+      triggerEl && triggerEl.isConnected
+        ? triggerEl.getBoundingClientRect().top + (window.scrollY || document.documentElement.scrollTop || 0)
+        : null;
+
+    const restoreTriggerFocus = (): void => {
+      if (triggerEl && triggerEl.isConnected && !triggerEl.hasAttribute("disabled")) {
+        triggerEl.focus({ preventScroll: true });
+        return;
+      }
+      if (returnKey) {
+        const byKey = document.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(returnKey)}"]`);
+        if (byKey && !byKey.hasAttribute("disabled")) {
+          byKey.focus({ preventScroll: true });
+          return;
+        }
+      }
+      if (fallbackKey) {
+        const byFallback = document.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fallbackKey)}"]`);
+        if (byFallback && !byFallback.hasAttribute("disabled")) {
+          byFallback.focus({ preventScroll: true });
+          return;
+        }
+      }
+    };
 
     const close = (confirmed: boolean): void => {
       document.removeEventListener("keydown", onKeyDown, true);
       backdrop.remove();
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
+      document.body.style.minHeight = prevBodyMinHeight;
+      restoreTriggerFocus();
       resolve({ confirmed, checked: checkboxInput ? checkboxInput.checked : false });
     };
+
+    const msgId = `collab-modal-msg-${++modalSeq}`;
 
     const confirmBtn = el("button", {
       type: "button",
@@ -286,8 +358,9 @@ export function showConfirmModal(opts: ConfirmModalOptions): Promise<ConfirmModa
         className: "modal-dialog",
         role: "dialog",
         ariaModal: "true",
+        ariaLabelledby: msgId,
       },
-      el("p", { className: "modal-message", text: opts.message }),
+      el("p", { id: msgId, className: "modal-message", text: opts.message }),
     );
 
     if (opts.checkboxLabel) {
@@ -334,9 +407,27 @@ export function showConfirmModal(opts: ConfirmModalOptions): Promise<ConfirmModa
       }
     };
 
+    // Measure page height before attaching the backdrop so the modal never skews initial measurement (#18).
+    const pageHeight = Math.max(
+      document.documentElement.scrollHeight,
+      document.body.scrollHeight,
+      window.innerHeight || 0,
+    );
+
     document.addEventListener("keydown", onKeyDown, true);
     document.body.appendChild(backdrop);
-    cancelBtn.focus();
+
+    // Position near triggering control and stretch page height if dialog is taller than page (#18).
+    const dialogHeight = Math.ceil(dialog.getBoundingClientRect().height || 180);
+    const { top, requiredPageHeight } = computeModalTop(triggerTop, dialogHeight, pageHeight, 12);
+    if (requiredPageHeight > pageHeight) {
+      document.body.style.minHeight = `${requiredPageHeight}px`;
+    }
+    backdrop.style.height = `${requiredPageHeight}px`;
+    dialog.style.top = `${top}px`;
+
+    dialog.scrollIntoView({ block: "nearest" });
+    cancelBtn.focus({ preventScroll: true });
   });
 }
 
@@ -378,21 +469,32 @@ export function captureFocus(container: HTMLElement): SavedFocus | null {
   };
 }
 
-export function restoreFocus(container: HTMLElement, saved: SavedFocus | null): void {
+export function restoreFocus(
+  container: HTMLElement,
+  saved: SavedFocus | null,
+  withProgrammaticFocus?: (fn: () => void) => void,
+): void {
   if (!saved) return;
   const target = container.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(saved.key)}"]`);
   if (!target) return;
-  target.focus({ preventScroll: true });
-  if (
-    (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
-    saved.selStart !== null &&
-    saved.selEnd !== null
-  ) {
-    try {
-      target.setSelectionRange(saved.selStart, saved.selEnd);
-    } catch {
-      // Non-selectable input types ignore setSelectionRange.
+  const doFocus = (): void => {
+    target.focus({ preventScroll: true });
+    if (
+      (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
+      saved.selStart !== null &&
+      saved.selEnd !== null
+    ) {
+      try {
+        target.setSelectionRange(saved.selStart, saved.selEnd);
+      } catch {
+        // Non-selectable input types ignore setSelectionRange.
+      }
     }
+  };
+  if (withProgrammaticFocus) {
+    withProgrammaticFocus(doFocus);
+  } else {
+    doFocus();
   }
 }
 
