@@ -94,6 +94,7 @@ export class HomeView {
     this.boundCompEnd = () => this.scheduler.endComposition();
     this.container.addEventListener("compositionstart", this.boundCompStart);
     this.container.addEventListener("compositionend", this.boundCompEnd);
+    this.scheduler.watchPresses(this.container);
 
     this.controller = new HomeController({
       bridge: options.bridge,
@@ -203,7 +204,7 @@ export class HomeView {
     const step = state.activeTab === "setup" ? state.setupStep : null;
     if (step !== null && this.shownStep !== null && step !== this.shownStep) {
       if (scrollParent) scrollParent.scrollTop = 0;
-      root.querySelector<HTMLElement>(".wizard-title")?.focus({ preventScroll: true });
+      if (document.hasFocus()) root.querySelector<HTMLElement>(".wizard-title")?.focus({ preventScroll: true });
     }
     this.shownStep = step;
   }
@@ -867,8 +868,8 @@ export class HomeView {
             void commitRow();
           }
         };
-        inInput.addEventListener("blur", () => void commitRow());
-        outInput.addEventListener("blur", () => void commitRow());
+        inInput.addEventListener("blur", () => this.afterBlur(commitRow));
+        outInput.addEventListener("blur", () => this.afterBlur(commitRow));
         inInput.addEventListener("keydown", onKey);
         outInput.addEventListener("keydown", onKey);
 
@@ -1109,6 +1110,11 @@ export class HomeView {
     );
   }
 
+  /** Saves once the focus has arrived where it is going: saving draws, and would drop it on the way. */
+  private afterBlur(commit: () => Promise<void>): void {
+    if (!this.scheduler.isSuppressingBlur()) setTimeout(() => void commit());
+  }
+
   private renderDeferredTextInput(
     label: string,
     serverValue: string,
@@ -1152,7 +1158,7 @@ export class HomeView {
       }
     };
 
-    input.addEventListener("blur", () => void commit());
+    input.addEventListener("blur", () => this.afterBlur(commit));
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();

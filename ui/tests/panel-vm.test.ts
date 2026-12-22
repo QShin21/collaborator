@@ -137,7 +137,7 @@ describe("Panel viewmodel across all panel.* fixtures (10.3)", () => {
     // panel.gate-blocked
     const gateBlocked = vmFor("panel.gate-blocked");
     assert.equal(gateBlocked.kind, "panel");
-    assert.equal(gateBlocked.activity.text, "本轮已自动返工一次，不再继续拦截。");
+    assert.equal(gateBlocked.activity.text, "这一轮还没做完，已让 GPT 继续");
     assert.equal(gateBlocked.activity.sinceMs, null);
     assert.ok(gateBlocked.direction.blocking.includes("测试 resume_twice 还在失败"));
 
@@ -172,6 +172,9 @@ describe("Panel viewmodel across all panel.* fixtures (10.3)", () => {
     assert.equal(followed.kind, "panel");
     assert.equal(followed.decisions.items[0].decidedText, "已决定：单独提交");
     assert.equal(followed.decisions.items[0].outcomeText, "GPT 已按这个决定做");
+    assert.deepEqual([followed.advice.items, followed.advice.reworkGroups], [[], []], "told before the turn just judged");
+    assert.equal(followed.advice.emptyText, "这一轮没有额外的建议，按 GPT 的计划继续就行。");
+    assert.ok(followed.advice.lastRelay);
     assert.equal(followed.goal.acceptance[0].statusLabel, "已满足");
     assert.equal(followed.progress.items[0].statusLabel, "已验收");
 
@@ -389,11 +392,40 @@ describe("What the panel says about where a verdict comes from", () => {
     const unfinished = changed("panel.on-track", (snapshot) => {
       snapshot.direction!.blocking = ["测试还在失败"];
     });
-    assert.equal(unfinished.advice.emptyText, plain);
+    assert.equal(unfinished.advice.emptyText, null, "the list of what is open stands right above");
     const oldGoal = changed("panel.on-track", (snapshot) => {
       snapshot.top!.stale = true;
     });
     assert.equal(oldGoal.advice.emptyText, plain);
+  });
+
+  it("keeps what GPT was told until a later turn has been judged", () => {
+    const told = (turn: number, state: "relayed" | "sent" | "new" | "drafted") =>
+      changed("panel.relayed", (snapshot) => {
+        snapshot.top!.turn = 5;
+        for (const item of [...snapshot.advice!.items!, ...snapshot.advice!.rework!]) Object.assign(item, { turn, state });
+      }).advice;
+    for (const state of ["relayed", "sent"] as const) {
+      assert.equal(told(4, state).items.length + told(4, state).reworkGroups.length, 0, state);
+      assert.ok(told(5, state).items.length > 0, `${state} about the turn on show`);
+    }
+    // Nobody knows whether a draft went out, and new advice has not been heard at all.
+    for (const state of ["new", "drafted"] as const) assert.ok(told(4, state).items.length > 0, state);
+  });
+
+  it("says that the first verdict is on its way, unless something stands in its way", () => {
+    const status = (name: string) => changed(name, () => {}).top.statusText;
+    assert.equal(status("panel.first-turn-running"), "GPT 做完这一轮后开始检查");
+    assert.equal(status("panel.consent-needed"), "");
+    assert.equal(status("panel.on-track"), "");
+  });
+
+  it("does not take missing hooks for a conversation that has not begun", () => {
+    const vm = vmFor("panel.unknown", { hooksHealth: { ok: true, total: 0, trusted: 0 } });
+    assert.equal(vm.kind, "panel");
+    const notice = vm.top.notices.find((n) => n.kind === "hooks");
+    assert.ok(notice?.text.startsWith("没有找到 Collaborator 的钩子"));
+    assert.equal(notice?.canOpenDiagnostics, true);
   });
 
   it("says what a lone reviewer is waiting for instead of calling it missing", () => {

@@ -8,6 +8,7 @@ export class RenderScheduler {
   private pending = false;
   private composing = false;
   private restoringFocus = false;
+  private pressed = false;
 
   constructor(renderFn: () => void) {
     this.renderFn = renderFn;
@@ -45,6 +46,25 @@ export class RenderScheduler {
     }
   }
 
+  /** An element replaced between press and release never gets its click: what comes then is drawn after. */
+  watchPresses(container: HTMLElement): void {
+    container.addEventListener("click", () => (this.pressed = false), true);
+    container.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      this.pressed = true;
+      const ends = new AbortController();
+      const end = (): void => {
+        ends.abort();
+        // After the click, which comes right behind the release.
+        setTimeout(() => {
+          this.pressed = false;
+          if (this.pending) this.requestRender();
+        });
+      };
+      for (const type of ["pointerup", "pointercancel", "blur"]) window.addEventListener(type, end, { signal: ends.signal });
+    });
+  }
+
   beginComposition(): void {
     this.composing = true;
   }
@@ -57,7 +77,7 @@ export class RenderScheduler {
   }
 
   requestRender(): void {
-    if (this.composing || this.rendering) {
+    if (this.composing || this.pressed || this.rendering) {
       this.pending = true;
       return;
     }

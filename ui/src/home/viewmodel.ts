@@ -316,7 +316,8 @@ export function buildRecentThreadsVM(
 /** Where the user reviews the hooks; only they can do it, and only in ChatGPT itself. */
 export const NO_HOOKS = "没有找到 Collaborator 的钩子";
 export const NO_HOOKS_HINT = "完全退出并重新打开 ChatGPT 桌面应用；如果还是没有，重新运行安装。";
-export const HOOKS_HINT = "在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任。";
+export const HOOKS_HINT =
+  "不信任它们，Collaborator 收不到对话。在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任。";
 
 export interface DiagnosticRowVM {
   label: string;

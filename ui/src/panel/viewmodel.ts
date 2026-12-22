@@ -24,6 +24,7 @@ import type {
   RoundSummary,
   SupervisorRef,
 } from "../types";
+import { NO_HOOKS, NO_HOOKS_HINT } from "../home/viewmodel";
 import type { PanelPhase } from "./controller";
 
 function str(v: unknown, fallback = ""): string {
@@ -572,12 +573,16 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     hooksHealth.ok === true &&
     typeof hooksHealth.trusted === "number" &&
     typeof hooksHealth.total === "number" &&
-    hooksHealth.trusted < hooksHealth.total
+    (hooksHealth.trusted < hooksHealth.total || hooksHealth.total === 0)
       ? { trusted: hooksHealth.trusted, total: hooksHealth.total }
       : null;
 
   let statusText = notStarted ? (untrustedHooks ? "未收到对话内容" : "") : str(topStatusRaw?.text);
   let basis = "";
+  if (verdict === null && statusCode === "idle" && banners.length === 0 && bool(rec(snapshot.activity)?.running, false)) {
+    // The first thing a new conversation shows: say that this is a wait, not a fault.
+    statusText = "GPT 做完这一轮后开始检查";
+  }
   if (!notStarted && verdict !== null && topTurn !== null) {
     const sameTurn = statusCode === "checked" && statusTurn === topTurn && statusText !== "";
     basis = [
@@ -595,7 +600,11 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   if (untrustedHooks) {
     notices.push({
       kind: "hooks",
-      text: `Collaborator 的钩子还没有全部信任（已信任 ${untrustedHooks.trusted}/${untrustedHooks.total}），所以收不到这条对话。在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任，然后发一条新消息。`,
+      canOpenDiagnostics: untrustedHooks.total === 0,
+      text:
+        untrustedHooks.total === 0
+          ? `${NO_HOOKS}，所以收不到这条对话。${NO_HOOKS_HINT}`
+          : `Collaborator 的钩子还没有全部信任（已信任 ${untrustedHooks.trusted}/${untrustedHooks.total}），所以收不到这条对话。在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任，然后发一条新消息。`,
     });
   }
   const staleNote = str(topRaw?.stale_note);
@@ -847,7 +856,8 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     let text = "等你的下一条消息";
     let since: number | null = null;
     if (gateRaw && str(gateRaw.text)) {
-      text = str(gateRaw.text);
+      // Sent back once, GPT is still at it. The worker's words are for when it has stopped again.
+      text = str(gateRaw.phase) === "blocked" && running ? "这一轮还没做完，已让 GPT 继续" : str(gateRaw.text);
       since = str(gateRaw.phase) === "waiting" ? num(gateRaw.since_ms) : null;
     } else if (running) {
       text = doing ? `GPT ${doing}` : "GPT 正在处理";
@@ -945,8 +955,11 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
 
   // Advice (7.8).
   const adviceRaw = rec(snapshot.advice);
+  // The verdict on a later turn already covers what GPT was told before it: that is no next step any more.
+  const over = (item: AdviceItem | ReworkItem): boolean =>
+    (item.state === "relayed" || item.state === "sent") && topTurn !== null && (num(item.turn) ?? topTurn) < topTurn;
   const adviceItems: AdviceItemVM[] = arr<AdviceItem>(adviceRaw?.items)
-    .filter((item) => item && typeof item === "object" && typeof item.id === "number")
+    .filter((item) => item && typeof item === "object" && typeof item.id === "number" && !over(item))
     .map((item) => {
       const stale = bool(item.stale, false);
       const act = adviceActionState(str(item.state, "new"), stale, supportsDraft);
@@ -966,7 +979,7 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     });
 
   const reworkRaw = arr<ReworkItem>(adviceRaw?.rework).filter(
-    (item) => item && typeof item === "object" && str(item.text).length > 0,
+    (item) => item && typeof item === "object" && str(item.text).length > 0 && !over(item),
   );
   const reworkByGroup = new Map<string, ReworkItem[]>();
   for (const item of reworkRaw) {
@@ -1026,11 +1039,14 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
           : directionRaw === null
             ? // The verdict above already says that there is none.
               null
-            : overtaken
-              ? `第 ${topTurn} 轮没有额外的建议。`
-              : goOn
-                ? "这一轮没有额外的建议，按 GPT 的计划继续就行。"
-                : "这一轮没有额外的建议。",
+            : direction.blocking.length > 0
+              ? // What keeps the turn from being done stands right above.
+                null
+              : overtaken
+                ? `第 ${topTurn} 轮没有额外的建议。`
+                : goOn
+                  ? "这一轮没有额外的建议，按 GPT 的计划继续就行。"
+                  : "这一轮没有额外的建议。",
     items: adviceItems,
     reworkGroups,
     lastRelay,

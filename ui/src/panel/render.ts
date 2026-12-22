@@ -64,6 +64,9 @@ export function focusAfter(key: string): string | null {
   }
   if (group === "advice" || group === "rework") return `${group}:preview:${id}`;
   if (key === "goal:save" || key === "goal:cancel") return "goal:edit-btn";
+  if (key === "ask:submit") return "ask:input";
+  if (group === "review") return `review:row:${id}`;
+  if (key === "fullpage:action") return "top:menu-btn";
   if (key === "pause:resume" || group === "menu") return "top:menu-btn";
   return null;
 }
@@ -131,6 +134,8 @@ export class PanelRenderer {
   private lastRestoredAskRoundId: number | null = null;
   private readonly openAskFolds = new Set<string>();
 
+  /** How far down the page was once the review just asked for had been brought up. */
+  private openedAt: number | null = null;
   private overlayOpen = false;
   private overlayView: HomeView | null = null;
   private overlayReturnFocusKey: string | null = null;
@@ -163,6 +168,7 @@ export class PanelRenderer {
     this.boundCompEnd = () => this.scheduler.endComposition();
     this.panelHost.addEventListener("compositionstart", this.boundCompStart);
     this.panelHost.addEventListener("compositionend", this.boundCompEnd);
+    this.scheduler.watchPresses(this.panelHost);
 
     this.boundDocClick = (e: MouseEvent) => {
       if (!this.menuOpen) return;
@@ -204,6 +210,9 @@ export class PanelRenderer {
       this.settledTurn = turn;
       this.settledHere.clear();
     }
+
+    // The tick counts for this pause only.
+    if (snap && snap.scope !== "paused") this.pauseBackfillChecked = false;
 
     // Auto-dismiss manual convene notice once the new snapshot contains that round (7.2).
     if (this.conveneBanner?.roundId && snap?.reviews?.items) {
@@ -306,9 +315,15 @@ export class PanelRenderer {
         const targetRow = this.panelHost.querySelector<HTMLElement>(`[data-round-id="${targetId}"]`);
         if (targetRow) {
           // Only clear pending scroll target once the target row actually exists in DOM (#11).
-          this.reviewStore.clearPendingScrollRoundId();
-          targetRow.scrollIntoView({ block: "nearest", behavior: "auto" });
-          opened = targetRow.querySelector<HTMLElement>(".row-btn");
+          // Again once its details are there: until then the page is too short to bring it up. Not
+          // if the reader has scrolled on since, and the focus goes along only the first time.
+          const loading = this.reviewStore.isLoading(targetId);
+          if (!loading) this.reviewStore.clearPendingScrollRoundId();
+          const page = document.scrollingElement;
+          if (page && this.openedAt !== null && this.openedAt !== savedScroll) page.scrollTop = savedScroll;
+          else targetRow.scrollIntoView({ block: "start" });
+          if (this.openedAt === null && document.hasFocus()) opened = targetRow.querySelector<HTMLElement>(".row-btn");
+          this.openedAt = loading && page ? (this.openedAt ?? page.scrollTop) : null;
         }
       } else if (document.scrollingElement) {
         document.scrollingElement.scrollTop = savedScroll;
@@ -702,7 +717,7 @@ export class PanelRenderer {
     if (!this.hasViews(vm)) return null;
 
     const views = el("div", { className: "views" });
-    const heading = d.differsText ?? (apart ? (top.supervisors.length > 1 ? "两家各自的判断" : "监督方的判断") : null);
+    const heading = d.differsText ?? (apart ? (d.notes.length + d.failed.length > 1 ? "两家各自的判断" : "监督方的判断") : null);
     if (heading) {
       const roundId = d.differsRoundId;
       views.appendChild(
@@ -1176,7 +1191,8 @@ export class PanelRenderer {
     this.expandedPendingId = id;
     this.rerender();
     const question = this.panelHost.querySelector<HTMLElement>(`[data-focus-key="dec:question:${id}"]`);
-    if (document.hasFocus()) question?.focus({ preventScroll: true });
+    // The keeper has put it there already, unless the reader went on to something else meanwhile.
+    if (document.activeElement !== question) return;
     question?.closest("section")?.scrollIntoView({ block: "start" });
   }
 
@@ -1826,7 +1842,7 @@ export class PanelRenderer {
       section.appendChild(el("ol", { className: "advice-list" }, ...a.items.map((item) => this.renderAdviceItem(item))));
     }
     if (a.reworkGroups.length > 0) {
-      section.appendChild(el("h2", { className: "section-title", text: "处理完之前还不能算做完" }));
+      section.appendChild(el("h2", { className: "section-title", text: "必须先处理，才能算做完" }));
       for (const group of a.reworkGroups) section.appendChild(this.renderReworkGroup(group));
     }
 
@@ -2075,6 +2091,7 @@ export class PanelRenderer {
             onClick: () => {
               this.openSections[drawer.key] = !isOpen;
               this.rerender();
+              this.panelHost.querySelector(`[data-drawer="${drawer.key}"]`)?.scrollIntoView({ block: "nearest" });
             },
           },
           drawer.title,
@@ -2085,6 +2102,7 @@ export class PanelRenderer {
       if (isOpen) {
         const body = drawer.body();
         body.classList.add("drawer");
+        body.dataset.drawer = drawer.key;
         body.insertBefore(el("h2", { className: "section-title", text: drawer.title }), body.firstChild);
         wrap.appendChild(body);
       }
@@ -2421,6 +2439,7 @@ export class PanelRenderer {
     const inList = this.reviewStore.hasInRegularList(roundId, snapshotItems);
     const needsFetch = this.reviewStore.openRow(roundId, inList);
     this.reviewStore.setPendingScrollRoundId(roundId);
+    this.openedAt = null;
     if (needsFetch) {
       await this.fetchReviewDetail(roundId);
     } else {

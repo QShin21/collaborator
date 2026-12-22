@@ -101,7 +101,7 @@ function original(roundId: number, orig: ReviewSeatOriginalVM, openSubdetails: S
         )
       : null,
     orig.nextSteps.length > 0 ? block("建议下一步", steps(orig.nextSteps)) : null,
-    listBlock("处理完之前还不能算做完", orig.rework),
+    listBlock("必须先处理，才能算做完", orig.rework),
     listBlock("不确定的地方", orig.uncertain),
   );
 }
@@ -138,7 +138,7 @@ function reviewBody(d: ReviewVM): Array<HTMLElement | null> {
       el("p", { text: d.conclusion }),
     ),
     d.nextSteps.length > 0 ? block("建议下一步", steps(d.nextSteps)) : null,
-    listBlock("处理完之前还不能算做完", d.rework),
+    listBlock("必须先处理，才能算做完", d.rework),
     listBlock("需要你决定", d.decisionQuestions),
     d.groups.length > 0
       ? block(

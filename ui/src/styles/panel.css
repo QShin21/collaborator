@@ -690,6 +690,15 @@
   margin-top: 6px;
 }
 
+/* Bulleted entries start where the ones with a status icon do. */
+.ledger .bullet-list > li {
+  padding-left: 26px;
+}
+
+.ledger .bullet-list > li::before {
+  left: 6px;
+}
+
 .ledger .muted-text {
   line-height: 23px;
 }
