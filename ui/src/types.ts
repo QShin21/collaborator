@@ -72,6 +72,13 @@ export interface TopSection {
   stale_note?: string | null;
 }
 
+export interface TrailPoint {
+  turn?: number;
+  verdict?: string | null;
+  reason?: string;
+  reviewed?: boolean;
+}
+
 export interface DecisionOption {
   label?: string;
   cost?: string;
@@ -333,6 +340,7 @@ export interface PanelSnapshot {
   supervisors?: SupervisorRef[] | null;
   banners?: BannerItem[] | null;
   top?: TopSection | null;
+  trail?: TrailPoint[] | null;
   decisions?: DecisionItem[] | null;
   goal?: GoalData | null;
   goal_version?: number;

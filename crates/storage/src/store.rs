@@ -838,9 +838,10 @@ impl Store {
             .optional()?)
     }
 
+    /// For an edited turn the last row of its number is the one `turn_by_number` would return.
     pub fn turns(&self, thread_id: &str) -> Result<Vec<TurnRow>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 ORDER BY number"))?;
+        let mut stmt = conn.prepare(&format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 ORDER BY number, rowid"))?;
         let rows = stmt.query_map([thread_id], turn_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -871,12 +872,16 @@ impl Store {
         Ok(removed)
     }
 
-    /// The most recent turn whose check finished, if any.
+    /// A check of an earlier edit no longer stands, even if its replacement failed.
     pub fn last_checked_turn(&self, thread_id: &str) -> Result<Option<TurnRow>> {
         Ok(self
             .conn()
             .query_row(
-                &format!("SELECT {TURN_COLUMNS} FROM turn WHERE thread_id = ?1 AND check_status = 'done' ORDER BY number DESC LIMIT 1"),
+                &format!(
+                    "SELECT {TURN_COLUMNS} FROM turn t WHERE thread_id = ?1 AND check_status = 'done'
+                     AND NOT EXISTS (SELECT 1 FROM turn newer WHERE newer.thread_id = t.thread_id AND newer.number = t.number AND newer.rowid > t.rowid)
+                     ORDER BY number DESC LIMIT 1"
+                ),
                 [thread_id],
                 turn_from_row,
             )
@@ -1406,6 +1411,19 @@ mod tests {
         store.upsert_turn("t1", "b", 2, TurnStatus::Completed, None, None).unwrap();
         assert_eq!(store.turns("t1").unwrap().iter().map(|t| t.number).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(store.last_checked_turn("t1").unwrap().unwrap().turn_id, "a");
+    }
+
+    #[test]
+    fn an_unreadable_check_leaves_the_other_turns_available() {
+        let store = Store::open_in_memory().unwrap();
+        store.touch_thread(&seed("t1", 1)).unwrap();
+        store.upsert_turn("t1", "a", 1, TurnStatus::Completed, None, None).unwrap();
+        store.upsert_turn("t1", "b", 2, TurnStatus::Completed, None, None).unwrap();
+        store.conn().execute("UPDATE turn SET merged_json = '{', check_status = 'done' WHERE turn_id = 'a'", []).unwrap();
+        let rows = store.turns("t1").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].merged, None);
+        assert_eq!(rows[1].turn_id, "b");
     }
 
     #[test]

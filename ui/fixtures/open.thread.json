@@ -35,6 +35,20 @@
       },
       "stale_note": null
     },
+    "trail": [
+      {
+        "turn": 1,
+        "verdict": "on_track",
+        "reason": "在按目标实现导入",
+        "reviewed": false
+      },
+      {
+        "turn": 2,
+        "verdict": "maybe_off",
+        "reason": "方向偏了：这一轮在优化查询，而目标是断点续传",
+        "reviewed": true
+      }
+    ],
     "decisions": [
       {
         "id": 1,

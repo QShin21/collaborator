@@ -33,6 +33,14 @@
     },
     "stale_note": null
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "on_track",
+      "reason": "提了方案",
+      "reviewed": false
+    }
+  ],
   "decisions": [
     {
       "id": 1,

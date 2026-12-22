@@ -31,6 +31,20 @@
     },
     "stale_note": null
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "on_track",
+      "reason": "在按目标实现导入",
+      "reviewed": false
+    },
+    {
+      "turn": 2,
+      "verdict": "on_track",
+      "reason": "回到了目标上",
+      "reviewed": false
+    }
+  ],
   "decisions": [
     {
       "id": 1,

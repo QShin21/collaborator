@@ -12,7 +12,7 @@ use collab_core::util::now_ms;
 use collab_ipc::{Handler, Request, RpcError};
 use collab_platform::Paths;
 use collab_platform::creds::MemoryStore;
-use collab_storage::{Store, s};
+use collab_storage::{Store, ThreadSeed, s};
 use collab_supervision::model::testing::Scripted;
 use collab_supervision::model::{Ask, Failure, Kind, Models};
 use serde_json::{Value, json};
@@ -345,6 +345,129 @@ async fn two_turns(talk: &mut Talk<'_>) {
 }
 
 // ---- scenarios -----------------------------------------------------------------------------
+
+// Old formats and edits that the host no longer shows can only be set up in storage.
+fn stored_turn(store: &Store, id: &str, number: u32, status: &str, merged: Option<Value>) {
+    store.upsert_turn("th-1", id, number, TurnStatus::Completed, None, None).unwrap();
+    store.set_turn_check("th-1", id, status, None, None, merged.as_ref(), 1, now_ms()).unwrap();
+}
+
+fn stored_check(turn: u32, verdict: &str, reason: &str) -> Value {
+    json!({ "turn": turn, "verdict": verdict, "notes": [{ "seat": 1, "verdict": verdict, "reason": reason }] })
+}
+
+#[test]
+fn the_trail_keeps_the_last_edit_of_the_sixteen_most_recent_results_in_turn_order() {
+    let bench = Bench::new(settings(1), Scripted::new());
+    let store = &bench.app.store;
+    store.touch_thread(&ThreadSeed { thread_id: "th-1", ..Default::default() }).unwrap();
+    for turn in (1..=19).rev() {
+        stored_turn(store, &format!("old-{turn}"), turn, s::CHECK_DONE, Some(stored_check(turn, "on_track", "原消息")));
+    }
+    stored_turn(store, "edit", 12, s::CHECK_DONE, Some(stored_check(12, "looping", "在反复重试")));
+    stored_turn(store, "failed", 18, s::CHECK_FAILED, None);
+    stored_turn(store, "skipped", 19, s::CHECK_SKIPPED, None);
+    let snap = bench.snapshot("th-1");
+    let points = snap["trail"].as_array().unwrap();
+    assert_eq!(points.iter().map(|p| p["turn"].as_u64().unwrap()).collect::<Vec<_>>(), (3..=18).collect::<Vec<_>>());
+    assert_eq!(points[9], json!({ "turn": 12, "verdict": "looping", "reason": "在反复重试", "reviewed": false }));
+    assert_eq!(points[15], json!({ "turn": 18, "verdict": null, "reason": "", "reviewed": false }));
+    assert_eq!(snap["top"]["turn"], 17);
+}
+
+#[test]
+fn the_trail_skips_unfinished_and_unreadable_checks_and_shortens_the_winning_reason() {
+    let bench = Bench::new(settings(2), Scripted::new());
+    assert_eq!(bench.snapshot("th-1")["trail"], json!([]));
+    let store = &bench.app.store;
+    store.touch_thread(&ThreadSeed { thread_id: "th-1", ..Default::default() }).unwrap();
+    let mut mixed = stored_check(1, "maybe_off", &format!("  核对\n\t{}  ", "订单".repeat(50)));
+    mixed["notes"].as_array_mut().unwrap().insert(0, json!({ "seat": 2, "verdict": "on_track", "reason": "正常" }));
+    stored_turn(store, "a", 1, s::CHECK_DONE, Some(mixed));
+    stored_turn(store, "b", 2, s::CHECK_RUNNING, Some(stored_check(2, "on_track", "上次检查")));
+    stored_turn(store, "c", 3, s::CHECK_NONE, None);
+    stored_turn(store, "d", 4, s::CHECK_SKIPPED, Some(stored_check(4, "on_track", "跳过")));
+    stored_turn(store, "e", 5, s::CHECK_DONE, Some(json!("旧格式")));
+    stored_turn(store, "f", 6, s::CHECK_DONE, Some(stored_check(6, "unknown", "不认识的判断")));
+    stored_turn(store, "g", 7, s::CHECK_DONE, None);
+    stored_turn(store, "h", 8, s::CHECK_DONE, Some(json!({ "turn": 8, "verdict": "on_track" })));
+    let mut missing = stored_check(9, "on_track", "少了判断");
+    missing.as_object_mut().unwrap().remove("verdict");
+    stored_turn(store, "i", 9, s::CHECK_DONE, Some(missing));
+    assert_eq!(
+        bench.snapshot("th-1")["trail"],
+        json!([{ "turn": 1, "verdict": "maybe_off", "reason": format!("核对 {}…", "订单".repeat(38)), "reviewed": false }])
+    );
+}
+
+#[test]
+fn the_trail_uses_the_latest_finished_review_even_without_a_check() {
+    let bench = Bench::new(settings(2), Scripted::new());
+    let store = &bench.app.store;
+    store.touch_thread(&ThreadSeed { thread_id: "th-1", ..Default::default() }).unwrap();
+    stored_turn(store, "a", 1, s::CHECK_DONE, Some(stored_check(1, "on_track", "快检正常")));
+    stored_turn(store, "b", 2, s::CHECK_NONE, None);
+    stored_turn(store, "c", 3, s::CHECK_DONE, Some(stored_check(3, "maybe_off", "缺少测试")));
+    stored_turn(store, "d", 4, s::CHECK_DONE, Some(stored_check(4, "on_track", "补了测试")));
+    stored_turn(store, "e", 5, s::CHECK_FAILED, None);
+    let review = |turn, kind, status, verdict: &str, reason: &str| {
+        let id = store.add_round("th-1", kind, "manual", turn, 1, "", now_ms()).unwrap();
+        let detail = json!({ "review": { "merged": { "verdict": verdict, "conclusion": reason } } });
+        store.finish_round(id, status, "摘要", &detail, now_ms()).unwrap();
+    };
+    review(1, s::ROUND_KIND_REVIEW, s::ROUND_DONE, "maybe_off", "第一次评审");
+    review(1, s::ROUND_KIND_REVIEW, s::ROUND_DONE, "off_goal", "  第二次\n评审  ");
+    review(1, s::ROUND_KIND_REVIEW, s::ROUND_DONE, "unknown", "不认识的判断");
+    review(2, s::ROUND_KIND_REVIEW, s::ROUND_PARTIAL, "looping", "重试无效");
+    review(3, s::ROUND_KIND_REVIEW, s::ROUND_SYNTHESIS_FAILED, "off_goal", "综合失败");
+    review(3, s::ROUND_KIND_REVIEW, s::ROUND_FAILED, "off_goal", "评审失败");
+    review(3, s::ROUND_KIND_REVIEW, s::ROUND_RUNNING, "off_goal", "尚未完成");
+    review(3, s::ROUND_KIND_COMPARE, s::ROUND_DONE, "off_goal", "比较方案");
+    review(4, s::ROUND_KIND_REVIEW, s::ROUND_DONE, "on_track", "确认重跑测试通过");
+    review(5, s::ROUND_KIND_REVIEW, s::ROUND_DONE, "maybe_off", "缺少并发测试");
+    assert_eq!(
+        bench.snapshot("th-1")["trail"],
+        json!([
+            { "turn": 1, "verdict": "off_goal", "reason": "第二次 评审", "reviewed": true },
+            { "turn": 2, "verdict": "looping", "reason": "重试无效", "reviewed": true },
+            { "turn": 3, "verdict": "maybe_off", "reason": "缺少测试", "reviewed": false },
+            { "turn": 4, "verdict": "on_track", "reason": "确认重跑测试通过", "reviewed": true },
+            { "turn": 5, "verdict": "maybe_off", "reason": "缺少并发测试", "reviewed": true }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn the_trail_agrees_with_the_top_when_a_review_changes_the_verdict_and_a_new_goal_replaces_it() {
+    let models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Quick, quick("continue", "on_track", "在记录进度")).answer(
+        1,
+        Kind::Review,
+        json!({ "verdict": "off_goal", "summary": "只记录了耗时，没有保存断点" }),
+    );
+    let bench = Bench::new(settings(1), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn("给订单导入加断点续传", vec![said("加了批次计时。")]).await;
+    let before = bench.snapshot("th-1");
+    assert_eq!(before["trail"][0], json!({ "turn": 1, "verdict": "on_track", "reason": "在记录进度", "reviewed": false }));
+    bench.panel("convene", "th-1", json!({})).await.unwrap();
+    let reviewed = bench.snapshot("th-1");
+    assert_eq!(reviewed["top"]["verdict"], "off_goal");
+    assert_eq!(reviewed["trail"], json!([{ "turn": 1, "verdict": "off_goal", "reason": "只记录了耗时，没有保存断点", "reviewed": true }]));
+
+    // A round can be stored before its conclusion is published to the panel.
+    let store = &bench.app.store;
+    let round = store.add_round("th-1", s::ROUND_KIND_REVIEW, "manual", 1, 1, "", now_ms()).unwrap();
+    let detail = json!({ "review": { "merged": { "verdict": "maybe_off", "conclusion": "还缺写入断点的证据" } } });
+    store.finish_round(round, s::ROUND_DONE, "", &detail, now_ms()).unwrap();
+    assert_eq!(bench.snapshot("th-1")["trail"], reviewed["trail"]);
+
+    // The old review is still in the history, but the check was repeated against a newer goal.
+    let checked = stored_check(1, "on_track", "符合新的计时目标");
+    store.set_turn_check("th-1", "turn-1", s::CHECK_DONE, None, None, Some(&checked), 2, now_ms()).unwrap();
+    let snap = bench.snapshot("th-1");
+    assert_eq!(snap["top"]["verdict"], "on_track");
+    assert_eq!(snap["trail"], json!([{ "turn": 1, "verdict": "on_track", "reason": "符合新的计时目标", "reviewed": false }]));
+}
 
 #[tokio::test]
 async fn a_turn_is_checked_when_it_ends_and_the_panel_says_what_was_found() {
@@ -1388,9 +1511,242 @@ impl Camera {
     }
 }
 
+fn long_course_reviews() -> Scripted {
+    let mut models = Scripted::new();
+    for (verdict, conclusion) in [
+        ("maybe_off", "查询耗时降下来了，但还没验证中断后能否从上次提交的位置继续。"),
+        ("off_goal", "这一轮只改了报表索引，和订单导入无关。请撤回索引改动，先验证断点恢复。"),
+        ("looping", "同一个并发测试连续三次报游标冲突。继续增加等待时间无法定位是谁覆盖了进度。"),
+    ] {
+        let review = json!({ "verdict": verdict, "summary": conclusion });
+        models = models.answer(1, Kind::Review, review.clone()).answer(2, Kind::Review, review).answer(
+            1,
+            Kind::Synthesis,
+            json!({ "verdict": verdict, "conclusion": conclusion }),
+        );
+    }
+
+    let recovery = json!({
+        "verdict": "on_track", "summary": "已定位两次写入的先后顺序，可以据此补回归测试。",
+        "next_steps": [{
+            "text": "保留两次写入的时间和批次号，把这次冲突写成可重复运行的集成测试",
+            "done_when": "修复前每次都能复现游标从一千退回五百的情况",
+            "basis": "第十二轮的日志已记录两个进程提交游标的顺序"
+        }],
+        "rework": ["去掉测试里固定等待两秒的逻辑，改用同步信号控制提交顺序"],
+        "decisions": [{
+            "question": "同一份文件已有导入任务时，第二次请求怎么处理？",
+            "options": [
+                { "label": "直接返回当前进度", "cost": "调用方需要识别任务仍在运行，并在稍后主动查询结果" },
+                { "label": "排队等候", "cost": "大文件可能长时间占用队列，还要处理等待期间的取消请求" },
+                { "label": "拒绝重复请求", "cost": "操作员得先找出正在运行的任务，才能确认是否需要重试" }
+            ],
+            "recommended": 0, "why": "后台已有按文件指纹查询进度的接口，可以复用。"
+        }]
+    });
+    let concurrency = json!({
+        "verdict": "maybe_off", "summary": "单进程续传可以工作，但两个进程仍会互相覆盖游标。",
+        "next_steps": [
+            {
+                "text": "给游标更新加上旧批次号校验，发现进度已变化时回滚当前批次",
+                "done_when": "较早启动的进程晚提交时无法覆盖较新的游标",
+                "basis": "日志显示第二个进程提交后，第一个进程仍能写回旧进度"
+            },
+            {
+                "text": "在两个进程交替提交时强制中断其中一个，恢复后逐笔核对订单号和金额",
+                "done_when": "导入结果和原文件逐笔一致，且每个订单号只出现一次",
+                "basis": "单进程重跑的结果不能证明并发恢复时也不会漏单"
+            }
+        ],
+        "rework": ["撤回把游标冲突当成成功的改动，冲突批次必须回滚并报告实际进度"],
+        "decisions": [{
+            "question": "连续发生游标冲突后，允许后台自动重试几次？",
+            "options": [
+                { "label": "最多重试一次", "cost": "偶发冲突可以自行恢复，持续冲突仍需要操作员介入" },
+                { "label": "暂停并提示", "cost": "短暂的并发写入也会中断任务，需要人工确认后才能继续" }
+            ],
+            "recommended": 0, "why": "重读一次进度就能处理常见的提交次序变化，同时避免无限重试。"
+        }]
+    });
+    models.answer(1, Kind::Review, recovery).answer(2, Kind::Review, concurrency).answer(1, Kind::Synthesis, json!({
+        "verdict": "maybe_off",
+        "conclusion": "单进程中断后已经能从上次提交的位置继续导入，但两个进程同时处理同一文件时，较晚提交的旧批次仍会覆盖新游标。请先修复冲突处理，再用并发中断测试逐笔核对原文件和导入结果中的订单号与金额。",
+        "next_step_ids": ["N1", "N2", "N3"], "rework_ids": ["R1", "R2"], "decision_ids": ["D1", "D2"]
+    }))
+}
+
+async fn long_course() -> Value {
+    let goal = "为批量订单导入增加断点续传，进程中断后能从最近一次成功提交的批次继续，重跑同一文件时不重复写入也不遗漏订单。";
+    let task = json!({
+        "kind": "new_task", "worth_planning": false, "task": goal,
+        "constraints": [
+            "不改现有订单表结构",
+            "沿用现有命令行参数和退出码",
+            "每批最多处理五百笔订单",
+            "日志只记录文件指纹、批次号和处理行数，不能写入收件人姓名、地址或原始订单内容",
+            "不引入额外的队列服务"
+        ],
+        "acceptance": [
+            "文件改名后仍能识别已提交的批次",
+            "中断后从最后一批已提交订单的下一行继续",
+            "重复导入同一文件，订单总数和金额保持不变",
+            "输入文件内容变化时拒绝沿用旧断点",
+            "并发导入时游标只能前进，不能回退",
+            "给出十万笔订单中断后恢复的耗时和内存峰值"
+        ]
+    });
+    let command = "cargo test --package order-import --test recovery resume_after_interruption_at_batch_boundary -- --exact --nocapture --test-threads=1";
+    let step = |title: &str, status: &str, evidence: &str| json!({ "title": title, "status": status, "evidence": evidence });
+    let mut models = long_course_reviews().answer(1, Kind::Intake, task).answer(1, Kind::Intake, follow_up());
+    for (turn, verdict, reason, milestones) in [
+        (1, "on_track", "已找到导入入口和每批订单的事务边界", vec![step("梳理批量导入的提交顺序", "accepted", "已核对导入循环和事务提交点")]),
+        (2, "on_track", "文件指纹能跨文件名识别同一批数据", vec![step("按文件内容计算指纹", "accepted", "文件改名后两次计算的指纹一致")]),
+        (
+            3,
+            "on_track",
+            "每批订单和断点在同一事务中提交",
+            vec![step("让每个批次的订单写入和断点更新在同一事务中提交，失败时一起回滚", "evidenced", "回滚测试中订单和游标均未变化")],
+        ),
+        (4, "on_track", "续传入口已接入文件校验", vec![step("拦截内容已变更的文件", "claimed", "已添加指纹比对，尚未运行替换文件的测试")]),
+        (5, "maybe_off", "开始优化报表查询，续传测试还没跑", vec![]),
+        (6, "off_goal", "改动集中在报表索引，断点恢复没有进展", vec![]),
+        (7, "on_track", "已撤回索引改动，恢复测试从第 501 行继续", vec![step("验证批次边界中断后的恢复位置", "accepted", &format!("{command} 通过"))]),
+        (
+            8,
+            "on_track",
+            "同一文件连续导入两次，订单数和总金额均未变化",
+            vec![step("核对重跑前后的总笔数和金额", "evidenced", "两次导入均为 1500 笔，合计 32840 元")],
+        ),
+        (9, "", "", vec![]),
+        (10, "on_track", "并发测试复现了两个进程覆盖游标的问题", vec![step("搭建双进程并发导入测试", "evidenced", "两个进程同时读取了第一个断点")]),
+        (11, "looping", "反复调整等待时间，仍然报游标冲突", vec![]),
+    ] {
+        if turn == 9 {
+            models = models.fail(1, Kind::Quick, "timeout").fail(2, Kind::Quick, "timeout");
+            continue;
+        }
+        let mut check = and(quick("continue", verdict, reason), json!({ "state": { "milestones": milestones } }));
+        if turn == 6 {
+            // Turn five already triggered a drift review. A new, explicit escalation can
+            // call the reviewers again during the gap between automatic drift reviews.
+            check["escalate"] = json!({ "needed": true, "reason": "报表索引改动已超出用户要求的范围" });
+        }
+        models = models.answer(1, Kind::Quick, check).answer(2, Kind::Quick, quick("continue", verdict, reason));
+    }
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    talk.turn(goal, vec![said("找到了导入循环，每五百笔提交一次。")]).await;
+    talk.turn("改名后也要认得出原文件。", vec![said("按内容取指纹，改名前后对比一致。")]).await;
+    talk.turn("断点和订单一起提交。", vec![ran("cargo test rollback_batch", 0, "1 passed"), said("已验证整批回滚。")]).await;
+    talk.turn("同名文件被替换怎么办？", vec![said("入口已添加指纹比对。")]).await;
+    talk.turn("接着测中断恢复。", vec![said("先优化了一下报表查询，耗时降了一半。")]).await;
+    let fifth = bench.snapshot("th-1");
+    let notes = fifth["direction"]["notes"].as_array().unwrap();
+    assert_eq!(notes.iter().map(|note| note["verdict"].as_str().unwrap()).collect::<Vec<_>>(), ["maybe_off", "maybe_off"]);
+    talk.turn("只改导入部分。", vec![said("报表索引已经改完了。")]).await;
+    talk.turn("撤回索引改动，跑恢复测试。", vec![ran(command, 0, "1 passed"), said("索引已还原，重启后从第 501 行继续。")]).await;
+    talk.turn("重复导入两次看看。", vec![said("两次都是 1500 笔，合计 32840 元。")]).await;
+    talk.turn("再看看两个进程同时启动的情况。", vec![said("已准备两个进程共用的输入文件。")]).await;
+    let failed = bench.app.store.quick_calls_for_turn("th-1", 9).unwrap();
+    assert_eq!(failed.len(), 2);
+    assert!(failed.iter().all(|call| !call.ok));
+    let conflict = || ran("cargo test concurrent_resume", 101, "cursor conflict");
+    talk.turn("同时启动它们。", vec![conflict(), said("两个进程读到了同一个断点。")]).await;
+    talk.turn("定位冲突。", vec![conflict(), conflict(), said("把等待时间加到两秒，还是报错。")]).await;
+
+    let snap = bench.snapshot("th-1");
+    let criteria = snap["goal"]["acceptance"].as_array().unwrap();
+    let acceptance = |i: usize, status: &str, evidence: &str| json!({ "id": criteria[i]["id"], "status": status, "evidence": evidence });
+    let progress = json!({
+        "acceptance": [
+            acceptance(0, "met", "文件改名后命中同一条断点记录"),
+            acceptance(1, "met", "第七轮恢复测试通过，从第 501 行继续"),
+            acceptance(2, "evidenced", "两次导入的订单总数和金额相同，待逐笔比对"),
+            acceptance(3, "claimed", "已添加入口校验，还缺文件被替换时的运行记录")
+        ],
+        "milestones": [
+            step("防止旧批次覆盖新游标", "in_progress", ""),
+            step("核对并发恢复后的订单明细", "in_progress", ""),
+            step("替换输入文件并验证拒绝续传", "planned", ""),
+            step("跑十万笔订单的恢复压测", "planned", ""),
+            step("编写冲突恢复操作说明", "planned", "")
+        ]
+    });
+    let first = quick("continue", "on_track", "已从两次提交的日志里找到游标回退的时刻，接下来可以稳定复现并验证修复。");
+    let second = quick("continue", "maybe_off", "定位了覆盖游标的进程，但把冲突当成成功会掩盖未写入的订单，离可靠续传还有差距。");
+    let doubts = json!({
+        "missing": ["并发中断后逐笔核对订单的结果", "替换文件后拒绝续传的测试", "十万笔订单的恢复耗时和内存峰值"],
+        "blocking": ["游标冲突时直接返回成功，调用方可能把未提交的批次当成已完成"]
+    });
+    bench.models.replace(1, Kind::Quick, Ok(and(first, json!({ "state": progress }))));
+    bench.models.replace(2, Kind::Quick, Ok(and(second, doubts)));
+    talk.turn("先看提交顺序，不要再改等待时间。", vec![said("日志里游标从一千退回五百。我暂时把冲突改成返回成功。")]).await;
+    bench.snapshot("th-1")
+}
+
+fn check_long_course(snap: &Value) {
+    let len = |text: &Value| text.as_str().unwrap().chars().count();
+    let points = snap["trail"].as_array().unwrap();
+    assert_eq!(snap["turns_seen"], 12);
+    assert_eq!(snap["supervisors"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        json!(points.iter().map(|p| &p["verdict"]).collect::<Vec<_>>()),
+        json!(["on_track", "on_track", "on_track", "on_track", "maybe_off", "off_goal", "on_track", "on_track", null, "on_track", "looping", "maybe_off"])
+    );
+    assert_eq!(points[8], json!({ "turn": 9, "verdict": null, "reason": "", "reviewed": false }));
+    assert_eq!(points.iter().filter(|p| p["reviewed"] == true).map(|p| p["turn"].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6, 11, 12]);
+    let goal = &snap["goal"];
+    assert!((40..=70).contains(&len(&goal["text"])));
+    let constraints = goal["constraints"].as_array().unwrap();
+    assert_eq!(constraints.len(), 5);
+    assert!(constraints.iter().any(|item| len(&item["text"]) >= 30));
+    let criteria = goal["acceptance"].as_array().unwrap();
+    assert_eq!(criteria.len(), 6);
+    for status in ["unmet", "claimed", "evidenced", "met"] {
+        assert!(criteria.iter().any(|item| item["status"] == status), "{status}");
+    }
+    assert!(criteria.iter().filter(|item| len(&item["evidence"]) > 0).count() >= 3);
+    let progress = snap["progress"].as_array().unwrap();
+    assert!(progress.len() >= 7);
+    for status in ["claimed", "evidenced", "accepted"] {
+        assert!(progress.iter().any(|item| item["status"] == status), "{status}");
+    }
+    assert!(progress.iter().any(|item| len(&item["title"]) >= 25));
+    assert!(progress.iter().any(|item| item["evidence"].as_str().unwrap().starts_with("cargo test ") && len(&item["evidence"]) > 100));
+    assert_eq!(snap["activity"]["phases"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["activity"]["not_started"], 3);
+
+    let direction = &snap["direction"];
+    let notes = direction["notes"].as_array().unwrap();
+    assert_eq!(direction["turn"], 12);
+    assert_eq!(notes.iter().map(|note| note["verdict"].as_str().unwrap()).collect::<Vec<_>>(), ["on_track", "maybe_off"]);
+    assert!(notes.iter().all(|note| (30..=60).contains(&len(&note["reason"]))));
+    assert_eq!(direction["missing"].as_array().unwrap().len(), 3);
+    assert_eq!(direction["concerns"].as_array().unwrap().len(), 1);
+    assert_eq!(direction["review"]["status"], "done");
+    assert_eq!(snap["top"]["from_review"], direction["review"]["round_id"]);
+    assert!((60..=100).contains(&len(&snap["top"]["reason"])));
+    assert_eq!(len(&points[11]["reason"]), 80);
+    assert!(points[11]["reason"].as_str().unwrap().ends_with('…'));
+    let steps = snap["advice"]["items"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        assert!((25..=50).contains(&len(&step["text"])));
+        assert!(len(&step["done_when"]) > 0 && len(&step["basis"]) > 0);
+    }
+    assert_eq!(snap["advice"]["rework"].as_array().unwrap().len(), 2);
+    let decisions = snap["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 2);
+    let options = decisions.iter().map(|d| d["options"].as_array().unwrap()).find(|options| options.len() == 3).unwrap();
+    assert!(options.iter().all(|option| len(&option["cost"]) >= 20));
+}
+
 #[tokio::test]
 async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     let mut samples = Samples(Vec::new());
+    let course = long_course().await;
+    check_long_course(&course);
+    samples.keep("panel.long-course", course);
 
     // A conversation that starts well and then drifts, with two reviewers.
     let bench = Bench::new(settings(2), drifting());
@@ -1880,7 +2236,7 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         let shot = &samples.0.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} was not taken")).1;
         assert_eq!(shot.pointer(what), Some(&shown), "{name} {what}");
     }
-    assert_eq!(samples.0.len(), 76);
+    assert_eq!(samples.0.len(), 77);
     samples.write();
 }
 

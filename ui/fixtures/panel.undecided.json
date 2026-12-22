@@ -22,6 +22,7 @@
     },
     "stale_note": null
   },
+  "trail": [],
   "decisions": [],
   "goal": null,
   "goal_version": 0,

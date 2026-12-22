@@ -33,6 +33,14 @@
     },
     "stale_note": null
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "maybe_off",
+      "reason": "偏离了目标：在做没人要求的查询优化",
+      "reviewed": true
+    }
+  ],
   "decisions": [
     {
       "id": 1,
