@@ -1,19 +1,7 @@
 import { Bridge } from "../bridge";
-import { clearChildren, el } from "../dom";
+import { showFatal } from "../dom";
 import { applyHostContext, bindSystemThemeFallback } from "../theme";
 import { HomeView } from "./view";
-
-function mountFatalError(root: HTMLElement, onReload: () => void): void {
-  clearChildren(root);
-  root.appendChild(
-    el(
-      "div",
-      { className: "empty-state-block" },
-      el("p", { className: "empty-state-text", text: "面板出了点问题。" }),
-      el("button", { type: "button", className: "btn btn-primary", text: "重新加载", onClick: onReload }),
-    ),
-  );
-}
 
 function boot(): void {
   const root = document.getElementById("app") ?? document.body;
@@ -41,7 +29,7 @@ function boot(): void {
 
   const handleFatal = (err: unknown): void => {
     console.error("Collaborator home error:", err);
-    mountFatalError(root, () => {
+    showFatal(root, () => {
       if (view) {
         void view.controller.loadHomeOverview();
       } else {

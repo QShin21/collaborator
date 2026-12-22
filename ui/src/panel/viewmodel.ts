@@ -2,7 +2,6 @@ import {
   errorReasonText,
   formatCap,
   formatElapsed,
-  formatSupervisorsLine,
   formatTime,
   formatTokens,
   formatUsd,
@@ -52,7 +51,6 @@ export type OverlayTarget = "setup" | "settings" | "diagnostics" | "budget" | "s
 export interface PanelNoticeVM {
   kind: "stale_note" | "stale_goal" | "check_failed" | "connection" | "hooks";
   text: string;
-  secondaryText?: string;
   canRetryCheck?: boolean;
   canOpenDiagnostics?: boolean;
 }
@@ -64,13 +62,40 @@ export interface BannerVM {
   overlayTarget: OverlayTarget;
 }
 
+/** One reviewer's place in a sentence: who, and which of the two marks stands for them. */
+export interface SeatRef {
+  seat: number;
+  name: string;
+}
+
+export interface SeatNoteVM extends SeatRef {
+  verdict: string | null;
+  label: string;
+  reason: string;
+}
+
+export interface SeatTextVM extends SeatRef {
+  text: string;
+}
+
+/** One checked turn on the course at the top of the panel. A turn whose check failed has no verdict. */
+export interface TrailPointVM {
+  turn: number;
+  verdict: string | null;
+  label: string;
+  reason: string;
+  reviewed: boolean;
+  current: boolean;
+}
+
 export interface TopVM {
   verdict: string | null;
   label: string;
-  differsSuffix: boolean;
-  turnText: string;
+  /** What the verdict rests on: which turn, and how closely it was looked at. */
+  basis: string;
   reason: string;
-  supervisorsLine: string;
+  trail: TrailPointVM[];
+  supervisors: SeatRef[];
   statusText: string;
   statusWarning: boolean;
   notices: PanelNoticeVM[];
@@ -94,8 +119,9 @@ export interface DecisionCardVM {
   status: string;
   isPending: boolean;
   chosen: number | null;
-  chosenLabel: string;
-  summaryLine: string;
+  /** What was decided, then what became of it. */
+  decidedText: string;
+  outcomeText: string;
   followWarning: boolean;
   canSendRecorded: boolean;
   canReopenRecorded: boolean;
@@ -106,7 +132,6 @@ export interface DecisionCardVM {
 
 export interface DecisionsSectionVM {
   visible: boolean;
-  title: string;
   pendingCount: number;
   items: DecisionCardVM[];
 }
@@ -152,34 +177,37 @@ export interface ProgressSectionVM {
 export interface ActivitySectionVM {
   skeleton: boolean;
   emptyText: string | null;
-  primaryText: string;
-  liveSinceMs: number | null;
-  livePrefix: string;
+  /** Nothing is under way: the next move is the user's. */
+  idle: boolean;
+  /** The gate is at work: GPT's turn is being held, or was sent back. */
+  gate: boolean;
+  text: string;
+  /** Set while the time spent is worth showing; the page keeps counting from it. */
+  sinceMs: number | null;
+  elapsedText: string;
   phases: string[];
   notStartedText: string | null;
 }
 
 export interface DirectionSectionVM {
-  skeleton: boolean;
-  emptyText: string | null;
   stale: boolean;
-  notes: string[];
-  failed: string[];
+  notes: SeatNoteVM[];
+  failed: SeatTextVM[];
   partialNote: string | null;
   differsText: string | null;
   differsRoundId: number | null;
-  concerns: string[];
+  concerns: SeatTextVM[];
   blocking: string[];
   missing: string[];
 }
 
 export interface AdviceItemVM {
   id: number;
-  number: number;
   text: string;
   doneWhen: string;
   basis: string;
   source: string;
+  seats: SeatRef[];
   state: "new" | "sent" | "drafted" | "relayed";
   stateText: string | null;
   showSend: boolean;
@@ -205,7 +233,7 @@ export interface AdviceSectionVM {
   emptyText: string | null;
   items: AdviceItemVM[];
   reworkGroups: ReworkGroupVM[];
-  lastRelay: { roundId: number; text: string } | null;
+  lastRelay: { roundId: number; turn: number | null; text: string } | null;
 }
 
 export interface PlanPointVM {
@@ -218,7 +246,7 @@ export interface PlanPointVM {
 }
 
 export interface PlansSectionVM {
-  title: string;
+  busy: boolean;
   state: string;
   summary: string;
   proposalRound: number | null;
@@ -232,21 +260,18 @@ export interface ReviewRowVM {
   id: number;
   kind: string;
   timeText: string;
-  triggerLabel: string;
+  title: string;
   status: string;
   summaryText: string;
 }
 
 export interface ReviewsSectionVM {
-  title: string;
+  busy: boolean;
   count: number;
-  items: ReviewRowVM[];
-  hasMore: boolean;
   emptyText: string | null;
 }
 
 export interface AskSectionVM {
-  title: string;
   busy: boolean;
   status: string;
   roundId: number | null;
@@ -257,14 +282,22 @@ export interface AskSectionVM {
   mergedAnswer: string | null;
   mergedDifferences: string[];
   mergedCaveats: string[];
-  answers: Array<{ seat: number; name: string; answer: string; caveats: string[] }>;
+  answers: Array<SeatRef & { answer: string; caveats: string[] }>;
   collapseAnswers: boolean;
-  failed: string[];
+  failed: SeatTextVM[];
+}
+
+export interface UsageMeterVM {
+  label: string;
+  spent: string;
+  cap: string | null;
+  /** How much of the cap is used, 0 to 1. Null when there is no cap. */
+  used: number | null;
 }
 
 export interface UsageSectionVM {
-  summaryLine: string;
-  seatsLine: string;
+  meters: UsageMeterVM[];
+  seats: Array<SeatRef & { tokens: string; cost: string }>;
   footnote: string;
 }
 
@@ -272,6 +305,8 @@ export type PanelViewModel =
   | { kind: "skeleton" }
   | {
       kind: "fullpage_message";
+      title: string;
+      /** Why it is so, where the title does not say it all. */
       message: string;
       subnote?: string;
       action?: {
@@ -305,8 +340,6 @@ export interface PanelViewInput {
   hooksHealth?: HooksHealth | null;
   showRetryNotice?: boolean;
   nowMs: number;
-  locale?: string;
-  timeZone?: string;
   supportsDraft: boolean;
 }
 
@@ -386,39 +419,44 @@ function adviceActionState(
 }
 
 export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
-  const { phase, errorMessage, snapshot, hooksHealth, showRetryNotice, nowMs, locale, timeZone, supportsDraft } = input;
+  const { phase, errorMessage, snapshot, hooksHealth, showRetryNotice, nowMs, supportsDraft } = input;
 
   if (phase === "fatal") {
     return {
       kind: "fullpage_message",
-      message: "面板出了点问题。",
+      title: "面板出了点问题",
+      message: "",
       action: { label: "重新加载", type: "reload" },
     };
   }
   if (phase === "worker_unavailable") {
     return {
       kind: "fullpage_message",
-      message: "Collaborator 的后台进程没有运行。",
+      title: "后台进程没有运行",
+      message: "现在不会检查任何对话，启动后会接着监督。",
       action: { label: "启动", type: "start_worker" },
     };
   }
   if (phase === "worker_start_failed") {
     return {
       kind: "fullpage_message",
-      message: "Collaborator 的后台进程没有运行。",
-      action: { label: "启动失败，打开诊断", type: "open_overlay", overlayTarget: "diagnostics" },
+      title: "后台进程没能启动",
+      message: "现在不会检查任何对话。",
+      action: { label: "打开诊断", type: "open_overlay", overlayTarget: "diagnostics" },
     };
   }
   if (phase === "version_mismatch") {
     return {
       kind: "fullpage_message",
-      message: str(errorMessage, "Collaborator 后台和插件版本不一致。"),
+      title: "后台和插件版本不一致",
+      message: str(errorMessage),
       action: { label: "打开诊断", type: "open_overlay", overlayTarget: "diagnostics" },
     };
   }
   if (phase === "unidentified_thread") {
     return {
       kind: "fullpage_message",
+      title: "认不出这是哪条对话",
       message: "没能确认这个面板对应哪条对话，所以不显示任何内容。",
       action: { label: "打开诊断", type: "open_overlay", overlayTarget: "diagnostics" },
     };
@@ -432,25 +470,46 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   const scopeNote = str(snapshot.scope_note) || defaultScopeNote(scope);
 
   if (scope === "unconfigured" || !setupComplete) {
+    // The only reviewer there is may just wait for the user to agree to where it sends.
+    const waiting = arr<BannerItem>(snapshot.banners).find((b) => b && b.code === "consent_needed" && str(b.text));
+    if (waiting) {
+      return {
+        kind: "fullpage_message",
+        title: "等你确认发送范围",
+        message: str(waiting.text),
+        action: { label: str(waiting.action_label, "去确认"), type: "open_overlay", overlayTarget: "setup" },
+      };
+    }
     return {
       kind: "fullpage_message",
-      message: "还没有配置监督模型。",
+      title: "还没有配置监督模型",
+      message: "选一家或两家外部模型，让它们看着你和 GPT 的对话，方向偏了就告诉你。",
       action: { label: "去设置", type: "open_overlay", overlayTarget: "setup" },
     };
   }
-  if (scope === "excluded" || scope === "cloud" || scope === "sub_agent") {
-    return { kind: "fullpage_message", message: scopeNote };
+  if (scope === "excluded") {
+    return {
+      kind: "fullpage_message",
+      title: "这个项目不监督",
+      message: scopeNote,
+      action: { label: "去设置", type: "open_overlay", overlayTarget: "settings" },
+    };
+  }
+  if (scope === "cloud" || scope === "sub_agent") {
+    return { kind: "fullpage_message", title: "这条对话不监督", message: scopeNote };
   }
   if (scope === "unreadable") {
     return {
       kind: "fullpage_message",
-      message: scopeNote || "无法读取这条对话的内容。",
+      title: "读不到这条对话",
+      message: scopeNote,
       action: { label: "打开诊断", type: "open_overlay", overlayTarget: "diagnostics" },
     };
   }
   if (scope === "undecided") {
     return {
       kind: "fullpage_message",
+      title: "还没有监督这条对话",
       message: scopeNote,
       subnote: "只发这之后的内容",
       action: { label: "从现在开始监督", type: "supervise" },
@@ -495,9 +554,17 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   const topTurn = num(topRaw?.turn);
   const differs = bool(topRaw?.differs, false);
   const fromReview = num(topRaw?.from_review);
-  const differsSuffix = !notStarted && differs && fromReview === null;
-  const turnText = !notStarted && verdict !== null && topTurn !== null ? `依据第 ${topTurn} 轮` : "";
+  const reviewed = !notStarted && fromReview !== null;
   const reason = notStarted ? "" : str(topRaw?.reason);
+  // A review can overrule the quick check of the same turn. What each reviewer said is then from before.
+  const quickVerdicts = arr(directionRaw?.notes).map((n) => str(rec(n)?.verdict)).filter(Boolean);
+  const notesTurn = num(directionRaw?.turn);
+  const overruled =
+    reviewed &&
+    verdict !== null &&
+    notesTurn === topTurn &&
+    quickVerdicts.length > 0 &&
+    !quickVerdicts.includes(verdict);
 
   const untrustedHooks =
     notStarted &&
@@ -509,11 +576,20 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
       ? { trusted: hooksHealth.trusted, total: hooksHealth.total }
       : null;
 
-  const statusText = notStarted
-    ? untrustedHooks
-      ? "未收到对话内容"
-      : ""
-    : str(topStatusRaw?.text);
+  let statusText = notStarted ? (untrustedHooks ? "未收到对话内容" : "") : str(topStatusRaw?.text);
+  let basis = "";
+  if (!notStarted && verdict !== null && topTurn !== null) {
+    const sameTurn = statusCode === "checked" && statusTurn === topTurn && statusText !== "";
+    basis = [
+      // The status says the turn already when nothing has happened since.
+      sameTurn ? statusText : `依据第 ${topTurn} 轮`,
+      overruled ? "评审后改判" : reviewed ? "评审过" : "",
+      differs && !reviewed ? "两家看法不同" : "",
+    ]
+      .filter(Boolean)
+      .join("，");
+    if (sameTurn) statusText = "";
+  }
 
   const notices: PanelNoticeVM[] = [];
   if (untrustedHooks) {
@@ -523,19 +599,18 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     });
   }
   const staleNote = str(topRaw?.stale_note);
-  if (staleNote) {
+  // The line under the verdict names both turns when it has both; then the note would only repeat it.
+  if (staleNote && !(basis && statusText)) {
     notices.push({ kind: "stale_note", text: staleNote });
   }
   if (bool(topRaw?.stale, false)) {
-    notices.push({ kind: "stale_goal", text: "以下结论基于之前的目标，新的检查结果出来后会更新。" });
+    notices.push({ kind: "stale_goal", text: "这个判断基于之前的目标，新的检查结果出来后会更新。" });
   }
   const checkFailedRaw = rec(snapshot.check_failed);
   if (checkFailedRaw && str(checkFailedRaw.note)) {
-    const lastDone = num(checkFailedRaw.last_done);
     notices.push({
       kind: "check_failed",
       text: str(checkFailedRaw.note),
-      secondaryText: lastDone !== null && lastDone > 0 ? `下面是第 ${lastDone} 轮的结果。` : undefined,
       canRetryCheck: true,
       canOpenDiagnostics: true,
     });
@@ -547,10 +622,10 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   const top: TopVM = {
     verdict: notStarted ? null : verdict,
     label,
-    differsSuffix,
-    turnText,
+    basis,
     reason,
-    supervisorsLine: formatSupervisorsLine(supervisors),
+    trail: notStarted ? [] : buildTrail(snapshot.trail, topTurn),
+    supervisors: supervisors.map((s) => ({ seat: s.seat, name: seatName(supervisors, s.seat) })),
     statusText,
     statusWarning: statusCode === "failed",
     notices,
@@ -589,27 +664,26 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     const chosenLabel = chosen !== null && options[chosen] ? options[chosen].label : "";
     const follow = str(d.follow, "unknown");
 
-    let summaryLine = "";
+    let decidedText = chosenLabel ? `已决定：${chosenLabel}` : "";
+    let outcomeText = "";
     let followWarning = false;
-    if (kind === "goal_change") {
-      summaryLine = `已决定：${chosenLabel}`;
-    } else if (status === "sent") {
-      if (follow === "followed") {
-        summaryLine = `已决定：${chosenLabel} · GPT 已按这个决定做`;
-      } else if (follow === "not_followed") {
-        summaryLine = `已决定：${chosenLabel} · GPT 还没有按这个决定做`;
-        followWarning = true;
-      } else {
-        summaryLine = `已决定：${chosenLabel} · 已发给 GPT，等待落实`;
+    if (kind !== "goal_change") {
+      if (status === "sent") {
+        if (follow === "followed") {
+          outcomeText = "GPT 已按这个决定做";
+        } else if (follow === "not_followed") {
+          outcomeText = "GPT 还没有按这个决定做";
+          followWarning = true;
+        } else {
+          outcomeText = "已发给 GPT，等待落实";
+        }
+      } else if (status === "drafted") {
+        outcomeText = "已加入草稿，等待发送";
+      } else if (status === "recorded") {
+        outcomeText = "已记录，尚未发给 GPT";
+      } else if (status === "self") {
+        decidedText = "你选择自己处理";
       }
-    } else if (status === "drafted") {
-      summaryLine = `已决定：${chosenLabel} · 已加入草稿，等待发送`;
-    } else if (status === "recorded") {
-      summaryLine = `已决定：${chosenLabel} · 已记录，尚未发给 GPT`;
-    } else if (status === "self") {
-      summaryLine = "你选择自己处理";
-    } else if (chosenLabel) {
-      summaryLine = `已决定：${chosenLabel}`;
     }
 
     return {
@@ -622,8 +696,8 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
       status,
       isPending: status === "pending",
       chosen,
-      chosenLabel,
-      summaryLine,
+      decidedText,
+      outcomeText,
       followWarning,
       canSendRecorded: kind !== "goal_change" && status === "recorded",
       canReopenRecorded: kind !== "goal_change" && status === "recorded",
@@ -635,7 +709,6 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
 
   const decisions: DecisionsSectionVM = {
     visible: decisionCards.length > 0,
-    title: pendingRaw.length > 0 ? `需要你决定（${pendingRaw.length}）` : "你的决定",
     pendingCount: pendingRaw.length,
     items: decisionCards,
   };
@@ -749,9 +822,11 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     activity = {
       skeleton: false,
       emptyText: "等你和 GPT 开始",
-      primaryText: "",
-      liveSinceMs: null,
-      livePrefix: "",
+      idle: true,
+      gate: false,
+      text: "",
+      sinceMs: null,
+      elapsedText: "",
       phases: [],
       notStartedText: null,
     };
@@ -759,42 +834,35 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     activity = {
       skeleton: true,
       emptyText: null,
-      primaryText: "",
-      liveSinceMs: null,
-      livePrefix: "",
+      idle: true,
+      gate: false,
+      text: "",
+      sinceMs: null,
+      elapsedText: "",
       phases: [],
       notStartedText: null,
     };
   } else {
-    let primaryText = "等你的下一条消息";
-    let liveSinceMs: number | null = null;
-    let livePrefix = "";
+    let idle = false;
+    let text = "等你的下一条消息";
+    let since: number | null = null;
     if (gateRaw && str(gateRaw.text)) {
-      const gateText = str(gateRaw.text);
-      const gateSince = num(gateRaw.since_ms);
-      if (str(gateRaw.phase) === "waiting" && gateSince !== null) {
-        livePrefix = gateText;
-        liveSinceMs = gateSince;
-        primaryText = `${gateText} · ${formatElapsed(nowMs - gateSince)}`;
-      } else {
-        primaryText = gateText;
-      }
+      text = str(gateRaw.text);
+      since = str(gateRaw.phase) === "waiting" ? num(gateRaw.since_ms) : null;
     } else if (running) {
-      const prefix = doing ? `GPT ${doing}` : "GPT 正在处理";
-      if (sinceMs !== null) {
-        livePrefix = prefix;
-        liveSinceMs = sinceMs;
-        primaryText = `${prefix} · ${formatElapsed(nowMs - sinceMs)}`;
-      } else {
-        primaryText = prefix;
-      }
+      text = doing ? `GPT ${doing}` : "GPT 正在处理";
+      since = sinceMs;
+    } else {
+      idle = true;
     }
     activity = {
       skeleton: false,
       emptyText: null,
-      primaryText,
-      liveSinceMs,
-      livePrefix,
+      idle,
+      gate: Boolean(gateRaw && str(gateRaw.text)),
+      text,
+      sinceMs: since,
+      elapsedText: since === null ? "" : formatElapsed(nowMs - since),
       phases,
       notStartedText: notStartedCount > 0 ? `还没开始的 ${notStartedCount} 项` : null,
     };
@@ -804,8 +872,6 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   let direction: DirectionSectionVM;
   if (!directionRaw) {
     direction = {
-      skeleton: checkingFirstTurn,
-      emptyText: notStarted ? "等你和 GPT 开始" : checkingFirstTurn ? null : "还没有检查结果",
       stale: false,
       notes: [],
       failed: [],
@@ -820,48 +886,51 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     const notes = arr(directionRaw.notes)
       .map((n) => rec(n))
       .filter((n): n is Record<string, unknown> => n !== null)
-      .map((n) => {
-        const name = str(n.name) || seatName(supervisors, num(n.seat) ?? 0);
-        const lbl = str(n.label) || verdictLabel(str(n.verdict));
-        const rsn = str(n.reason);
-        return rsn ? `${name}：${lbl}。${rsn}` : `${name}：${lbl}`;
+      .map((n): SeatNoteVM => {
+        const seatVerdict = str(n.verdict) || null;
+        return {
+          ...seatRef(n, supervisors),
+          verdict: seatVerdict,
+          label: str(n.label) || verdictLabel(seatVerdict),
+          reason: str(n.reason),
+        };
       });
-    const failed = arr(directionRaw.failed)
-      .map((f) => rec(f))
-      .filter((f): f is Record<string, unknown> => f !== null)
-      .map((f) => {
-        const name = str(f.name) || seatName(supervisors, num(f.seat) ?? 0);
-        const rsn = str(f.reason) || errorReasonText(str(f.code));
-        return `${name}：${rsn}`;
-      });
-    const partialNote = str(directionRaw.partial_note) || null;
+    const failed = seatFailures(directionRaw.failed, supervisors);
+    // On the economy setting one reviewer checks each turn; the other has not failed, it was not asked.
+    const askedOne = supervisors.length > 1 && notes.length === 1 && failed.length === 0 && !reviewed;
     const dirDiffers = bool(directionRaw.differs, false);
     const reviewRef = rec(directionRaw.review);
     const reviewRoundId = num(reviewRef?.round_id);
     const reviewStatus = str(reviewRef?.status);
+    const partialNote =
+      str(directionRaw.partial_note) ||
+      (reviewStatus === "synthesis_failed"
+        ? "评审的意见都收到了，但没能合成一个结论。"
+        : askedOne
+          ? `这一轮只请了 ${notes[0].name} 检查。`
+          : null);
     let differsText: string | null = null;
     let differsRoundId: number | null = null;
-    if (dirDiffers) {
-      if (!reviewRef || reviewStatus === "running" || reviewRoundId === null) {
-        differsText = "两家看法不同，正在请它们细看";
-      } else {
-        differsText = "两家看法不同";
-        differsRoundId = reviewRoundId;
-      }
+    if (overruled || reviewStatus === "synthesis_failed") {
+      differsText = "评审前的快速判断";
+      differsRoundId = reviewRoundId ?? fromReview;
+    } else if (reviewed && notesTurn !== null && notesTurn !== topTurn) {
+      // The verdict comes from a review of a turn that has no quick check of its own.
+      differsText = `第 ${notesTurn} 轮检查时的判断`;
+    } else if (dirDiffers && reviewStatus === "running") {
+      differsText = "两家看法不同，正在请它们细看";
+    } else if (dirDiffers && reviewRoundId !== null) {
+      differsText = "两家看法不同";
+      differsRoundId = reviewRoundId;
     }
     const concerns = arr(directionRaw.concerns)
       .map((c) => rec(c))
       .filter((c): c is Record<string, unknown> => c !== null && str(c.text).length > 0)
-      .map((c) => {
-        const name = str(c.name) || seatName(supervisors, num(c.seat) ?? 0);
-        return `${name}：${str(c.text)}`;
-      });
+      .map((c): SeatTextVM => ({ ...seatRef(c, supervisors), text: str(c.text) }));
     const blocking = arr<string>(directionRaw.blocking).filter((s) => typeof s === "string" && s.length > 0);
     const missing = arr<string>(directionRaw.missing).filter((s) => typeof s === "string" && s.length > 0);
 
     direction = {
-      skeleton: false,
-      emptyText: null,
       stale: bool(directionRaw.stale, false),
       notes,
       failed,
@@ -878,16 +947,18 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   const adviceRaw = rec(snapshot.advice);
   const adviceItems: AdviceItemVM[] = arr<AdviceItem>(adviceRaw?.items)
     .filter((item) => item && typeof item === "object" && typeof item.id === "number")
-    .map((item, idx) => {
+    .map((item) => {
       const stale = bool(item.stale, false);
       const act = adviceActionState(str(item.state, "new"), stale, supportsDraft);
       return {
         id: item.id,
-        number: idx + 1,
         text: str(item.text),
         doneWhen: str(item.done_when),
         basis: str(item.basis),
         source: str(item.source),
+        seats: arr<number>(item.seats)
+          .filter((seat) => typeof seat === "number")
+          .map((seat) => ({ seat, name: seatName(supervisors, seat) })),
         ...act,
         stale,
         preview: str(item.preview),
@@ -926,14 +997,24 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     lastRelayRaw && lastRelayRound !== null && str(lastRelayRaw.text)
       ? {
           roundId: lastRelayRound,
-          text:
-            num(lastRelayRaw.turn) !== null
-              ? `第 ${num(lastRelayRaw.turn)} 轮 · ${str(lastRelayRaw.text)}`
-              : str(lastRelayRaw.text),
+          turn: num(lastRelayRaw.turn),
+          text: str(lastRelayRaw.text),
         }
       : null;
 
   const hasAdviceContent = adviceItems.length > 0 || reworkGroups.length > 0;
+  // With a newer turn on its way, "go on as planned" would speak of a turn nobody has looked at yet.
+  const overtaken = topTurn !== null && statusTurn !== null && statusTurn > topTurn;
+  // Nor may it stand next to anything that says otherwise.
+  const reviewState = str(rec(directionRaw?.review)?.status);
+  const goOn =
+    verdict === "on_track" &&
+    !bool(topRaw?.stale, false) &&
+    pendingRaw.length === 0 &&
+    reviewState !== "running" &&
+    reviewState !== "synthesis_failed" &&
+    direction.concerns.length === 0 &&
+    direction.blocking.length === 0;
   const advice: AdviceSectionVM = {
     skeleton: !hasAdviceContent && checkingFirstTurn,
     emptyText: hasAdviceContent
@@ -942,9 +1023,14 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
         ? "等你和 GPT 开始"
         : checkingFirstTurn
           ? null
-          : directionRaw !== null
-            ? "这一轮没有额外的建议，按 GPT 的计划继续就行。"
-            : "还没有检查结果",
+          : directionRaw === null
+            ? // The verdict above already says that there is none.
+              null
+            : overtaken
+              ? `第 ${topTurn} 轮没有额外的建议。`
+              : goOn
+                ? "这一轮没有额外的建议，按 GPT 的计划继续就行。"
+                : "这一轮没有额外的建议。",
     items: adviceItems,
     reworkGroups,
     lastRelay,
@@ -967,7 +1053,7 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
     }));
 
   const plans: PlansSectionVM = {
-    title: planInProgress ? "方案对比 · 进行中" : "方案对比",
+    busy: planInProgress,
     state: planState,
     summary: str(plansRaw?.summary),
     proposalRound: num(plansRaw?.proposal_round),
@@ -984,13 +1070,10 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   );
   const reviewCount = num(reviewsRaw?.count) ?? reviewItemsRaw.length;
   const hasRunningReview = reviewItemsRaw.some((r) => str(r.status) === "running");
-  const reviewRows: ReviewRowVM[] = reviewItemsRaw.map((r) => formatReviewRow(r, nowMs, locale, timeZone));
   const reviews: ReviewsSectionVM = {
-    title: `评审记录（${reviewCount}）${hasRunningReview ? " · 进行中" : ""}`,
+    busy: hasRunningReview,
     count: reviewCount,
-    items: reviewRows,
-    hasMore: reviewCount > reviewRows.length,
-    emptyText: reviewRows.length === 0 ? "还没有评审记录" : null,
+    emptyText: reviewItemsRaw.length === 0 ? "还没有评审记录。到了关键的一轮，会请强模型细看。" : null,
   };
 
   // Ask (7.12).
@@ -1012,17 +1095,7 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
         caveats: arr<string>(body?.caveats).filter((c) => typeof c === "string" && c.length > 0),
       };
     });
-  const askFailed = arr(askedRaw?.failed)
-    .map((f) => rec(f))
-    .filter((f): f is Record<string, unknown> => f !== null)
-    .map((f) => {
-      const name = str(f.name) || seatName(supervisors, num(f.seat) ?? 0);
-      const rsn = str(f.reason) || errorReasonText(str(f.code));
-      return `${name}：${rsn}`;
-    });
-
   const ask: AskSectionVM = {
-    title: askBusy ? "问评审团 · 进行中" : "问评审团",
     busy: askBusy,
     status: askStatus,
     roundId: num(askRaw?.round_id),
@@ -1039,35 +1112,24 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
       : [],
     answers,
     collapseAnswers: mergedRaw !== null && answers.length > 1,
-    failed: askFailed,
+    failed: seatFailures(askedRaw?.failed, supervisors),
   };
 
   // Usage (7.13).
   const usageRaw = rec(snapshot.usage);
-  const threadUsd = num(usageRaw?.thread_usd) ?? 0;
-  const threadCap = num(usageRaw?.thread_cap_usd);
-  const todayUsd = num(usageRaw?.today_usd) ?? 0;
-  const dailyCap = num(usageRaw?.daily_cap_usd);
-  const threadPart =
-    threadCap !== null
-      ? `本对话${formatUsd(threadUsd)} / ${formatCap(threadCap)}`
-      : `本对话${formatUsd(threadUsd)}`;
-  const todayPart =
-    dailyCap !== null ? `今天${formatUsd(todayUsd)} / ${formatCap(dailyCap)}` : `今天${formatUsd(todayUsd)}`;
-  const seatsLine = arr(usageRaw?.by_seat)
-    .map((u) => rec(u))
-    .filter((u): u is Record<string, unknown> => u !== null)
-    .map((u) => {
-      const name = str(u.name) || seatName(supervisors, num(u.seat) ?? 0);
-      const tokens = formatTokens(num(u.tokens) ?? 0);
-      const cost = formatUsd(num(u.cost_usd) ?? 0);
-      return `${name} ${tokens}（${cost}）`;
-    })
-    .join(" · ");
-
   const usage: UsageSectionVM = {
-    summaryLine: `${threadPart} · ${todayPart}`,
-    seatsLine,
+    meters: [
+      usageMeter("本对话", num(usageRaw?.thread_usd) ?? 0, num(usageRaw?.thread_cap_usd)),
+      usageMeter("今天", num(usageRaw?.today_usd) ?? 0, num(usageRaw?.daily_cap_usd)),
+    ],
+    seats: arr(usageRaw?.by_seat)
+      .map((u) => rec(u))
+      .filter((u): u is Record<string, unknown> => u !== null)
+      .map((u) => ({
+        ...seatRef(u, supervisors),
+        tokens: formatTokens(num(u.tokens) ?? 0),
+        cost: formatUsd(num(u.cost_usd) ?? 0),
+      })),
     footnote: "按各家公开价格估算，和实际账单会有出入。",
   };
 
@@ -1090,6 +1152,47 @@ export function buildPanelViewModel(input: PanelViewInput): PanelViewModel {
   };
 }
 
+function seatRef(raw: Record<string, unknown>, supervisors: SupervisorRef[]): SeatRef {
+  const seat = num(raw.seat) ?? 0;
+  return { seat, name: str(raw.name) || seatName(supervisors, seat) };
+}
+
+/** The reviewers who did not answer, each with the few words that say why. */
+function seatFailures(raw: unknown, supervisors: SupervisorRef[]): SeatTextVM[] {
+  return arr(raw)
+    .map((f) => rec(f))
+    .filter((f): f is Record<string, unknown> => f !== null)
+    .map((f) => ({ ...seatRef(f, supervisors), text: str(f.reason) || errorReasonText(str(f.code)) }));
+}
+
+function buildTrail(raw: unknown, currentTurn: number | null): TrailPointVM[] {
+  const points: TrailPointVM[] = [];
+  for (const entry of arr(raw)) {
+    const p = rec(entry);
+    const turn = num(p?.turn);
+    if (!p || turn === null) continue;
+    const verdict = str(p.verdict) || null;
+    points.push({
+      turn,
+      verdict,
+      label: verdict === null ? "检查失败" : verdictLabel(verdict),
+      reason: str(p.reason),
+      reviewed: bool(p.reviewed, false),
+      current: turn === currentTurn,
+    });
+  }
+  return points;
+}
+
+function usageMeter(label: string, spent: number, cap: number | null): UsageMeterVM {
+  return {
+    label,
+    spent: formatUsd(spent),
+    cap: cap === null ? null : formatCap(cap),
+    used: cap === null ? null : cap > 0 ? Math.min(1, Math.max(0, spent / cap)) : 1,
+  };
+}
+
 export function formatReviewRow(
   r: RoundSummary,
   nowMs: number,
@@ -1105,11 +1208,13 @@ export function formatReviewRow(
     summaryText = `没有完成：${rawSummary}`;
   }
   const createdMs = num(r.created_ms);
+  const turn = num(r.turn);
+  const label = str(r.trigger_label, "评审");
   return {
     id: r.id,
     kind: str(r.kind),
     timeText: createdMs !== null ? formatTime(createdMs, nowMs, locale, timeZone) : "",
-    triggerLabel: str(r.trigger_label, "评审"),
+    title: turn ? `第 ${turn} 轮 ${label}` : label,
     status,
     summaryText,
   };
@@ -1117,29 +1222,24 @@ export function formatReviewRow(
 
 // ---- Review Detail ViewModel (7.11) ---------------------------------------------------------
 
-export interface ReviewGroupClaimVM {
-  seatName: string;
-  text: string;
+export interface ReviewGroupClaimVM extends SeatTextVM {
   evidence: string;
   notFound: boolean;
 }
 
 export interface ReviewGroupVM {
   topic: string;
+  relation: "agree" | "conflict" | "single";
   relationLabel: string;
   claims: ReviewGroupClaimVM[];
   reason: string;
 }
 
-export interface UnadoptedClaimVM {
-  seatName: string;
-  text: string;
+export interface UnadoptedClaimVM extends SeatTextVM {
   reason: string;
 }
 
-export interface ReviewSeatOriginalVM {
-  seat: number;
-  name: string;
+export interface ReviewSeatOriginalVM extends SeatRef {
   summary: string;
   claims: Array<{ text: string; evidence: string }>;
   nextSteps: Array<{ text: string; doneWhen: string; basis: string }>;
@@ -1147,9 +1247,7 @@ export interface ReviewSeatOriginalVM {
   uncertain: string[];
 }
 
-export interface ProposalSeatVM {
-  seat: number;
-  name: string;
+export interface ProposalSeatVM extends SeatRef {
   approach: string;
   points: Array<{ question: string; choice: string; why: string; alternatives: string }>;
   steps: string[];
@@ -1161,7 +1259,7 @@ export interface ProposalSeatVM {
 export interface CompareDetailPointVM {
   question: string;
   gpt: string;
-  positions: Array<{ name: string; choice: string; why: string; alternatives: string }>;
+  positions: Array<SeatRef & { choice: string; why: string; alternatives: string }>;
   recommendationLabel: string;
   recommendation: string;
   reason: string;
@@ -1169,14 +1267,15 @@ export interface CompareDetailPointVM {
 
 export type ReviewDetailViewModel =
   | { kind: "running"; text: string }
-  | { kind: "failed"; text: string; failedLines: string[]; callsSummary: string }
+  | { kind: "failed"; text: string; failed: SeatTextVM[]; calls: SeatTextVM[] }
   | {
       kind: "review";
       roundId: number;
       partialNotice: string | null;
       sideBySide: boolean;
       sideBySideNotice: string | null;
-      conclusionHeading: string;
+      onlyName: string | null;
+      verdict: string | null;
       verdictText: string;
       conclusion: string;
       nextSteps: Array<{ text: string; doneWhen: string; basis: string }>;
@@ -1186,40 +1285,47 @@ export type ReviewDetailViewModel =
       unadopted: UnadoptedClaimVM[];
       uncertain: string[];
       originals: ReviewSeatOriginalVM[];
-      callsSummary: string;
+      calls: SeatTextVM[];
     }
   | {
       kind: "compare";
       summary: string;
       points: CompareDetailPointVM[];
       proposals: ProposalSeatVM[];
-      callsSummary: string;
+      calls: SeatTextVM[];
     }
   | {
       kind: "proposal";
       summary: string;
       proposals: ProposalSeatVM[];
-      failedLines: string[];
-      callsSummary: string;
+      failed: SeatTextVM[];
+      calls: SeatTextVM[];
     }
-  | { kind: "relay"; summary: string; heading: string; text: string; callsSummary: string }
-  | { kind: "gate"; summary: string; heading: string; text: string; callsSummary: string };
+  | { kind: "relay"; summary: string; heading: string; text: string; calls: SeatTextVM[] }
+  | { kind: "gate"; summary: string; heading: string; text: string; calls: SeatTextVM[] };
 
-function formatCallsSummary(calls: unknown, supervisors: SupervisorRef[]): string {
+const CALL_KINDS: Record<string, string> = {
+  quick: "检查",
+  review: "评审",
+  synthesis: "综合",
+  proposal: "出方案",
+  compare: "对比",
+  ask: "回答",
+};
+
+/** What each reviewer was asked for in this round and what it cost, one line per call. */
+function callLines(calls: unknown, supervisors: SupervisorRef[]): SeatTextVM[] {
   return arr(calls)
     .map((c) => rec(c))
     .filter((c): c is Record<string, unknown> => c !== null)
     .map((c) => {
-      const name = str(c.name) || seatName(supervisors, num(c.seat) ?? 0);
-      if (bool(c.ok, true)) {
-        const tokens = formatTokens(num(c.tokens) ?? 0);
-        const cost = formatUsd(num(c.cost_usd) ?? 0);
-        return `${name} ${tokens}（${cost}）`;
-      }
-      const rsn = str(c.reason) || errorReasonText(str(c.error));
-      return `${name}：${rsn}`;
-    })
-    .join(" · ");
+      const text = bool(c.ok, true)
+        ? `${formatTokens(num(c.tokens) ?? 0)}（${formatUsd(num(c.cost_usd) ?? 0)}）`
+        : str(c.reason) || errorReasonText(str(c.error));
+      const who = seatRef(c, supervisors);
+      const what = CALL_KINDS[str(c.kind)];
+      return { ...who, name: what ? `${who.name} ${what}` : who.name, text };
+    });
 }
 
 function parseProposals(rawProposals: unknown, supervisors: SupervisorRef[]): ProposalSeatVM[] {
@@ -1251,6 +1357,10 @@ function parseProposals(rawProposals: unknown, supervisors: SupervisorRef[]): Pr
     });
 }
 
+function relationOf(relation: string): "agree" | "conflict" | "single" {
+  return relation === "agree" || relation === "conflict" ? relation : "single";
+}
+
 function relationLabel(relation: string): string {
   switch (relation) {
     case "agree":
@@ -1268,7 +1378,7 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
   const supervisors = arr<SupervisorRef>(root?.supervisors).filter(
     (s) => s && typeof s === "object" && typeof s.seat === "number",
   );
-  const callsSummary = formatCallsSummary(root?.calls, supervisors);
+  const calls = callLines(root?.calls, supervisors);
   const status = str(round?.status);
   const kind = str(round?.kind, "review");
   const summary = str(round?.summary);
@@ -1280,15 +1390,7 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
   }
 
   if (status === "failed") {
-    const failedLines = arr(detail?.failed)
-      .map((f) => rec(f))
-      .filter((f): f is Record<string, unknown> => f !== null)
-      .map((f) => {
-        const name = str(f.name) || seatName(supervisors, num(f.seat) ?? 0);
-        const rsn = str(f.reason) || errorReasonText(str(f.code));
-        return `${name}：${rsn}`;
-      });
-    return { kind: "failed", text: `没有完成：${summary}`, failedLines, callsSummary };
+    return { kind: "failed", text: `没有完成：${summary}`, failed: seatFailures(detail?.failed, supervisors), calls };
   }
 
   if (kind === "relay") {
@@ -1297,7 +1399,7 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
       summary,
       heading: "附给 GPT 的原话",
       text: str(detail?.text),
-      callsSummary,
+      calls,
     };
   }
 
@@ -1307,25 +1409,17 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
       summary,
       heading: "让 GPT 继续时说的话",
       text: str(detail?.text),
-      callsSummary,
+      calls,
     };
   }
 
   if (kind === "proposal") {
-    const failedLines = arr(detail?.failed)
-      .map((f) => rec(f))
-      .filter((f): f is Record<string, unknown> => f !== null)
-      .map((f) => {
-        const name = str(f.name) || seatName(supervisors, num(f.seat) ?? 0);
-        const rsn = str(f.reason) || errorReasonText(str(f.code));
-        return `${name}：${rsn}`;
-      });
     return {
       kind: "proposal",
       summary,
       proposals: parseProposals(detail?.proposals, supervisors),
-      failedLines,
-      callsSummary,
+      failed: seatFailures(detail?.failed, supervisors),
+      calls,
     };
   }
 
@@ -1358,6 +1452,7 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
           .map((id) => entryMap.get(id))
           .filter((e): e is NonNullable<typeof e> => Boolean(e))
           .map((e) => ({
+            seat: e.seat,
             name: seatName(supervisors, e.seat),
             choice: e.choice,
             why: e.why,
@@ -1378,7 +1473,7 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
       summary,
       points,
       proposals: parseProposals(detail?.proposals, supervisors),
-      callsSummary,
+      calls,
     };
   }
 
@@ -1398,11 +1493,6 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
   for (const f of failedList) {
     const s = num(f.seat);
     if (s !== null) missingSeatNums.add(s);
-  }
-  for (const sup of supervisors) {
-    if (!answeredSeats.has(sup.seat)) {
-      missingSeatNums.add(sup.seat);
-    }
   }
 
   let partialNotice: string | null = null;
@@ -1443,14 +1533,15 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
       for (const cid of claimIds) {
         const cl = claimMap.get(cid);
         if (!cl) continue;
-        const name = seatName(supervisors, cl.seat);
-        groupClaims.push({ seatName: name, text: cl.text, evidence: cl.evidence, notFound: cl.notFound });
+        const who = { seat: cl.seat, name: seatName(supervisors, cl.seat), text: cl.text };
+        groupClaims.push({ ...who, evidence: cl.evidence, notFound: cl.notFound });
         if (!adoptedSet.has(cid)) {
-          unadopted.push({ seatName: name, text: cl.text, reason });
+          unadopted.push({ ...who, reason });
         }
       }
       groups.push({
         topic: str(g.topic),
+        relation: relationOf(str(g.relation)),
         relationLabel: relationLabel(str(g.relation)),
         claims: groupClaims,
         reason,
@@ -1504,16 +1595,14 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
     };
   });
 
-  const onlyName = originals.length === 1 ? originals[0].name : null;
-  const conclusionHeading = onlyName ? `评审结论 · 仅 ${onlyName} 参与` : "评审结论";
-
   return {
     kind: "review",
     roundId,
     partialNotice,
     sideBySide,
-    sideBySideNotice: sideBySide ? "两家意见已收到，暂时无法生成综合结论。" : null,
-    conclusionHeading,
+    sideBySideNotice: sideBySide ? "还没有综合结论，下面是两家各自的原话。" : null,
+    onlyName: originals.length === 1 ? originals[0].name : null,
+    verdict: merged ? str(merged.verdict) || null : null,
     verdictText: merged?.verdict ? verdictLabel(str(merged.verdict)) : "",
     conclusion: merged ? str(merged.conclusion) : summary,
     nextSteps,
@@ -1523,6 +1612,6 @@ export function buildReviewDetailViewModel(data: ReviewDetailData | null | undef
     unadopted,
     uncertain,
     originals,
-    callsSummary,
+    calls,
   };
 }

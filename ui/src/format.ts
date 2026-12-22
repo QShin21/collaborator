@@ -122,13 +122,6 @@ export function verdictLabel(verdict: string | null | undefined): string {
   }
 }
 
-export function formatSupervisorsLine(supervisors: SupervisorRef[] | null | undefined): string {
-  const list = Array.isArray(supervisors) ? supervisors.filter((s) => s && typeof s.name === "string" && s.name.length > 0) : [];
-  if (list.length === 0) return "";
-  if (list.length === 1) return `${list[0].name}（单家监督）`;
-  return list.map((s) => s.name).join(" · ");
-}
-
 export function seatName(supervisors: SupervisorRef[] | null | undefined, seat: number): string {
   if (Array.isArray(supervisors)) {
     const found = supervisors.find((s) => s && s.seat === seat && typeof s.name === "string" && s.name.length > 0);

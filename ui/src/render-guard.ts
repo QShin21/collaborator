@@ -87,6 +87,10 @@ export class BusyLock {
     return this.active.has(group);
   }
 
+  get isAnyLocked(): boolean {
+    return this.active.size > 0;
+  }
+
   isActiveButton(group: string, buttonKey: string): boolean {
     return this.active.get(group) === buttonKey;
   }

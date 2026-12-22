@@ -455,8 +455,12 @@ describe("Wizard draft seeding, price validation, stale settings_read, model ret
     const overview = loadFixture<HomeOverviewData>("home.overview");
     const seat1 = overview.settings!.supervisors![0];
     const vm = buildSupervisorCardVM(seat1, undefined, null);
-    assert.equal(vm.title, "监督方 1 · Claude · Anthropic（Claude）");
-    assert.equal(vm.title.includes("））"), false);
+    assert.equal(vm.name, "Claude");
+    assert.equal(vm.seatLabel, "监督方 1");
+    assert.equal(vm.kindLabel, "Anthropic（Claude）");
+    const unnamed = buildSupervisorCardVM({ ...seat1, name: "" }, undefined, null);
+    assert.equal(unnamed.name, "监督方 1");
+    assert.equal(unnamed.seatLabel, null, "the seat is not said twice");
 
     const h = setupHomeController();
     h.setToolHandler((name, _args, id) => {

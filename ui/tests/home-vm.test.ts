@@ -182,7 +182,7 @@ describe("Global page viewmodel and flows (10.7)", () => {
     assert.equal(vm.rows[0].text, "已安装，版本 0.1.0");
 
     assert.equal(vm.rows[1].label, "钩子");
-    assert.equal(vm.rows[1].level, "error");
+    assert.equal(vm.rows[1].level, "todo");
     assert.equal(vm.rows[1].text, "还有 2 个钩子等待审阅");
 
     assert.equal(vm.rows[2].label, "后台进程");
@@ -215,6 +215,14 @@ describe("Global page viewmodel and flows (10.7)", () => {
     assert.equal(downVm.rows[2].level, "error");
     assert.equal(downVm.rows[0].text, "—");
     assert.equal(downVm.rows[1].text, "—");
+    assert.equal(downVm.lastEventLine, "最近一次收到对话事件：未知");
+  });
+
+  it("does not call it fine when the host lists no hooks at all", () => {
+    const none = structuredClone(loadFixture<HealthData>("home.health-deep"));
+    none.hooks = { ...none.hooks, ok: true, total: 0, trusted: 0 } as never;
+    const row = buildDiagnosticsVM(none as never, false).rows[1];
+    assert.deepEqual([row.level, row.text], ["error", "没有找到 Collaborator 的钩子"]);
   });
 
   it("sorts deprecated models last with label and updates price overrides cleanly", () => {

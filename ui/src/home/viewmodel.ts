@@ -67,7 +67,11 @@ export interface ModelOptionVM {
 
 export interface SupervisorCardVM {
   seat: number;
-  title: string;
+  /** What the user calls this reviewer; its seat when it has no name yet. */
+  name: string;
+  /** The seat, when the name does not already say it. */
+  seatLabel: string | null;
+  kindLabel: string;
   hostLine: string;
   state: string;
   statusText: string;
@@ -177,11 +181,7 @@ export function buildSupervisorCardVM(
 ): SupervisorCardVM {
   const seatLabel = `监督方 ${s.seat}`;
   const kindLabel = s.kind_label ?? "";
-  const hasDistinctName = Boolean(s.name && s.name.trim() && s.name.trim() !== seatLabel);
-  // Avoid nested parentheses like 监督方 1 · Claude（Anthropic（Claude）） (Rework #23).
-  const title = hasDistinctName
-    ? `${seatLabel} · ${s.name}${kindLabel ? ` · ${kindLabel}` : ""}`
-    : `${seatLabel}${kindLabel ? ` · ${kindLabel}` : ""}`;
+  const name = s.name && s.name.trim() ? s.name.trim() : seatLabel;
 
   const hostLine = s.shares_seat1_connection
     ? "使用监督方 1 的连接配置"
@@ -233,7 +233,9 @@ export function buildSupervisorCardVM(
 
   return {
     seat: s.seat,
-    title,
+    name,
+    seatLabel: name === seatLabel ? null : seatLabel,
+    kindLabel,
     hostLine,
     state,
     statusText,
@@ -278,6 +280,7 @@ export function buildPriceOverrides(
 
 export interface RecentThreadVM {
   title: string;
+  verdict: string | null;
   verdictLabel: string;
   paused: boolean;
   timeText: string;
@@ -298,6 +301,7 @@ export function buildRecentThreadsVM(
     emptyText: null,
     items: list.map((t) => ({
       title: t.title && t.title.trim() ? t.title : "（没有标题）",
+      verdict: t.verdict || null,
       verdictLabel: t.verdict_label && t.verdict_label.trim() ? t.verdict_label : "还没有判断",
       paused: Boolean(t.paused),
       timeText:
@@ -309,10 +313,20 @@ export function buildRecentThreadsVM(
   };
 }
 
+/** Where the user reviews the hooks; only they can do it, and only in ChatGPT itself. */
+export const NO_HOOKS = "没有找到 Collaborator 的钩子";
+export const NO_HOOKS_HINT = "完全退出并重新打开 ChatGPT 桌面应用；如果还是没有，重新运行安装。";
+export const HOOKS_HINT = "在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任。";
+
 export interface DiagnosticRowVM {
   label: string;
-  level: "ok" | "error" | "unknown";
+  /** `todo`: nothing is broken, but it waits for the user. */
+  level: "ok" | "todo" | "error" | "unknown";
   text: string;
+  /** What to do about it, where the text does not say so. */
+  hint?: string;
+  /** It is put right on the settings tab. */
+  inSettings?: boolean;
 }
 
 export interface DiagnosticsVM {
@@ -351,7 +365,7 @@ export function buildDiagnosticsVM(
       { label: "模型连接", level: "unknown", text: "—" },
       { label: "预算", level: "unknown", text: "—" },
     ];
-    const lastEventLine = "最近一次收到对话事件：还没有收到过";
+    const lastEventLine = "最近一次收到对话事件：未知";
     const copyText = [
       ...rows.map((r) => `${r.label}：${r.text}`),
       lastEventLine,
@@ -377,10 +391,12 @@ export function buildDiagnosticsVM(
   if (h.hooks && h.hooks.ok === true) {
     const total = typeof h.hooks.total === "number" ? h.hooks.total : 0;
     const trusted = typeof h.hooks.trusted === "number" ? h.hooks.trusted : 0;
-    if (trusted >= total) {
+    if (total === 0) {
+      hooksRow = { label: "钩子", level: "error", text: NO_HOOKS, hint: NO_HOOKS_HINT };
+    } else if (trusted >= total) {
       hooksRow = { label: "钩子", level: "ok", text: `钩子已信任 ${trusted}/${total}` };
     } else {
-      hooksRow = { label: "钩子", level: "error", text: `还有 ${total - trusted} 个钩子等待审阅` };
+      hooksRow = { label: "钩子", level: "todo", text: `还有 ${total - trusted} 个钩子等待审阅`, hint: HOOKS_HINT };
     }
   } else if (h.hooks && h.hooks.reason) {
     hooksRow = { label: "钩子", level: "unknown", text: h.hooks.reason };
@@ -412,7 +428,7 @@ export function buildDiagnosticsVM(
   } else {
     const hasErr = conns.some((c) => !c.ok);
     const text = conns.map((c) => `${c.name || `监督方 ${c.seat}`}：${c.status || ""}`).join("；");
-    connRow = { label: "模型连接", level: hasErr ? "error" : "ok", text };
+    connRow = { label: "模型连接", level: hasErr ? "error" : "ok", text, inSettings: hasErr };
   }
 
   // 6. 预算
@@ -430,6 +446,7 @@ export function buildDiagnosticsVM(
     label: "预算",
     level: usedUp ? "error" : "ok",
     text: budgetText,
+    inSettings: usedUp,
   };
 
   const rows = [pluginRow, hooksRow, workerRow, historyRow, connRow, budgetRow];

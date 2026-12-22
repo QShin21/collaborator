@@ -4,7 +4,6 @@ import {
   formatCap,
   formatDuration,
   formatElapsed,
-  formatSupervisorsLine,
   formatTime,
   formatTokens,
   formatUptime,
@@ -53,21 +52,13 @@ describe("format utilities (5.4)", () => {
     assert.equal(formatTokens(1234567), "1,234,567 token");
   });
 
-  it("formats verdict labels and supervisor lines", () => {
+  it("formats verdict labels and reviewer names", () => {
     assert.equal(verdictLabel("on_track"), "方向正常");
     assert.equal(verdictLabel("maybe_off"), "可能偏离");
     assert.equal(verdictLabel("off_goal"), "已偏离目标");
     assert.equal(verdictLabel("looping"), "原地打转");
     assert.equal(verdictLabel(null), "还没有判断");
 
-    assert.equal(formatSupervisorsLine([{ seat: 1, name: "Claude" }]), "Claude（单家监督）");
-    assert.equal(
-      formatSupervisorsLine([
-        { seat: 1, name: "Claude" },
-        { seat: 2, name: "Gemini" },
-      ]),
-      "Claude · Gemini",
-    );
     assert.equal(seatName([{ seat: 1, name: "Claude" }], 1), "Claude");
     assert.equal(seatName([{ seat: 1, name: "Claude" }], 2), "监督方 2");
   });

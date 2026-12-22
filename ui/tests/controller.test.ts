@@ -590,7 +590,8 @@ describe("Resynthesize flow and refresh hold (10.6 & Rework #2, #8)", () => {
     assert.equal(afterVm.kind, "review");
     if (afterVm.kind === "review") {
       assert.equal(afterVm.sideBySide, false);
-      assert.equal(afterVm.conclusionHeading, "评审结论");
+      assert.equal(afterVm.onlyName, null);
+      assert.ok(afterVm.verdictText.length > 0);
     }
 
     h.controller.stop();

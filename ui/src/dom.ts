@@ -107,117 +107,122 @@ export function clearChildren(node: Node): void {
   }
 }
 
-function svgEl(tag: string, attrs: Record<string, string>): SVGElement {
+export function svgEl(tag: string, attrs: Record<string, string>, ...children: SVGElement[]): SVGElement {
   const node = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) {
     node.setAttribute(k, v);
   }
+  for (const child of children) node.appendChild(child);
   return node;
 }
 
+export const stroked = { fill: "none", stroke: "currentColor", "stroke-linecap": "round", "stroke-linejoin": "round" };
+
 /**
- * Verdict indicator: distinct by BOTH shape and color (contract 7.2 & 8).
+ * A verdict as a mark: a short stretch of the course that the panel draws at its top. The dashed
+ * line leads to the goal. The solid one stays on it, leaves it, leaves it further, or goes round in
+ * a circle, so that each verdict has a shape of its own as well as a color.
  */
-export function verdictDot(verdict: string | null): SVGElement {
-  const svg = svgEl("svg", {
-    viewBox: "0 0 12 12",
-    width: "10",
-    height: "10",
-    class: `verdict-dot verdict-${verdict ?? "none"}`,
-    "aria-hidden": "true",
-  });
+export function verdictMark(verdict: string | null): SVGElement {
+  const mark = (...shapes: SVGElement[]): SVGElement =>
+    svgEl(
+      "svg",
+      { viewBox: "0 0 26 16", class: `verdict-mark verdict-${verdict ?? "none"}`, "aria-hidden": "true" },
+      ...shapes,
+    );
+  const goal = (y: number): SVGElement =>
+    svgEl("path", { ...stroked, class: "goal-line", d: `M1 ${y}H25`, "stroke-width": "1", "stroke-dasharray": "3 2.5" });
+  const way = (d: string): SVGElement => svgEl("path", { ...stroked, d, "stroke-width": "2" });
+  const ship = (cx: number, cy: number): SVGElement =>
+    svgEl("circle", { cx: String(cx), cy: String(cy), r: "3.5", fill: "currentColor" });
   switch (verdict) {
     case "on_track":
-      // Solid circle
-      svg.appendChild(svgEl("circle", { cx: "6", cy: "6", r: "4.5", fill: "currentColor" }));
-      break;
+      return mark(way("M1 8H25"), ship(17, 8));
     case "maybe_off":
-      // Solid diamond (distinct shape + warning color)
-      svg.appendChild(svgEl("polygon", { points: "6,1 11,6 6,11 1,6", fill: "currentColor" }));
-      break;
+      return mark(goal(4), way("M1 4C9 4 9 11 18 11"), ship(19, 11));
     case "off_goal":
-      // Solid rounded square (distinct shape + danger color)
-      svg.appendChild(svgEl("rect", { x: "1.5", y: "1.5", width: "9", height: "9", rx: "2", fill: "currentColor" }));
-      break;
+      return mark(goal(2.5), way("M1 2.5C10 2.5 9 12.5 20 12.5"), ship(21, 12.5));
     case "looping":
-      // Hollow ring (warning color)
-      svg.appendChild(
-        svgEl("circle", { cx: "6", cy: "6", r: "4", fill: "none", stroke: "currentColor", "stroke-width": "2" }),
-      );
-      break;
+      return mark(goal(3), way("M1 3H13C21 3 21 14 14.5 14S8.5 6.5 13 3.5"), ship(13, 3.5));
     default:
-      // Hollow muted circle
-      svg.appendChild(
-        svgEl("circle", { cx: "6", cy: "6", r: "4", fill: "none", stroke: "currentColor", "stroke-width": "1.5" }),
-      );
-      break;
+      return mark(goal(8));
   }
-  return svg;
+}
+
+export type WorkStatus = "unmet" | "claimed" | "evidenced" | "met" | "accepted";
+
+/** How far something has come: empty, a quarter, half, done. The words for it stand in the title. */
+export function statusGlyph(status: WorkStatus, label: string): HTMLElement {
+  const ring = (): SVGElement => svgEl("circle", { cx: "8", cy: "8", r: "6.2", "stroke-width": "1.6", ...stroked });
+  const shapes: Record<WorkStatus, SVGElement[]> = {
+    unmet: [ring()],
+    claimed: [ring(), svgEl("path", { d: "M8 8V1.8A6.2 6.2 0 0 1 14.2 8Z", fill: "currentColor" })],
+    evidenced: [ring(), svgEl("path", { d: "M8 1.8a6.2 6.2 0 0 1 0 12.4Z", fill: "currentColor" })],
+    met: [],
+    accepted: [],
+  };
+  const done = [
+    svgEl("circle", { cx: "8", cy: "8", r: "7", fill: "currentColor" }),
+    svgEl("path", { class: "glyph-tick", d: "M4.9 8.3 7.1 10.5 11.2 5.8", "stroke-width": "1.8", ...stroked }),
+  ];
+  return el(
+    "span",
+    { className: `status-glyph glyph-${status}`, title: label, ariaLabel: label, role: "img" },
+    svgEl("svg", { viewBox: "0 0 16 16", "aria-hidden": "true" }, ...(status === "met" || status === "accepted" ? done : shapes[status])),
+  );
 }
 
 /**
- * Acceptance / progress status glyph with accessible label and hover title (7.4 & 7.5).
+ * A reviewer's mark: the first letter of the name, in the ink and the shape of its seat. No
+ * product's own logo is used. The name itself is always written next to it or said by it.
  */
-export function statusGlyph(status: "unmet" | "claimed" | "evidenced" | "met" | "accepted", label: string): HTMLElement {
-  const wrap = el("span", {
-    className: `status-glyph glyph-${status}`,
-    title: label,
-    ariaLabel: label,
-    role: "img",
+export function seatMark(who: { seat: number; name: string }): HTMLElement {
+  // A reviewer nobody has named yet is called after its seat; there the number says more.
+  const initial = who.name.startsWith("监督方") ? String(who.seat) : (Array.from(who.name.trim())[0] ?? String(who.seat));
+  return el("span", {
+    className: `seat-mark ${who.seat === 2 ? "seat-2" : "seat-1"}`,
+    text: initial.toUpperCase(),
+    ariaHidden: "true",
   });
-  const svg = svgEl("svg", {
-    viewBox: "0 0 14 14",
-    width: "13",
-    height: "13",
-    "aria-hidden": "true",
-  });
-
-  if (status === "met" || status === "accepted") {
-    svg.appendChild(
-      svgEl("path", {
-        d: "M2.5 7.3L5.6 10.4L11.5 3.6",
-        fill: "none",
-        stroke: "currentColor",
-        "stroke-width": "1.8",
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-      }),
-    );
-  } else if (status === "evidenced") {
-    svg.appendChild(
-      svgEl("circle", { cx: "7", cy: "7", r: "5.2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }),
-    );
-    svg.appendChild(svgEl("path", { d: "M7 1.8 A5.2 5.2 0 0 1 7 12.2 Z", fill: "currentColor" }));
-  } else if (status === "claimed") {
-    svg.appendChild(
-      svgEl("circle", { cx: "7", cy: "7", r: "5.2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }),
-    );
-    svg.appendChild(svgEl("path", { d: "M7 7 L7 1.8 A5.2 5.2 0 0 1 12.2 7 Z", fill: "currentColor" }));
-  } else {
-    svg.appendChild(
-      svgEl("circle", { cx: "7", cy: "7", r: "5.2", fill: "none", stroke: "currentColor", "stroke-width": "1.4" }),
-    );
-  }
-  wrap.appendChild(svg);
-  return wrap;
 }
 
-export function diagDot(level: "ok" | "error" | "unknown", label: string): HTMLElement {
+/** What went wrong with the thing it stands under. */
+export function fieldError(text: string | null | undefined): HTMLElement | null {
+  return text ? el("div", { className: "field-error", text }) : null;
+}
+
+/** All there is to show once the page itself has failed. */
+export function showFatal(root: HTMLElement, onReload: () => void): void {
+  clearChildren(root);
+  root.appendChild(
+    el(
+      "div",
+      { className: "standalone" },
+      el("h1", { className: "verdict", text: "面板出了点问题" }),
+      el(
+        "div",
+        { className: "action-row" },
+        el("button", { type: "button", className: "btn btn-primary", text: "重新加载", onClick: onReload }),
+      ),
+    ),
+  );
+}
+
+export function diagDot(level: "ok" | "todo" | "error" | "unknown", label: string): HTMLElement {
   const wrap = el("span", {
     className: `diag-dot diag-${level}`,
     title: label,
     ariaLabel: label,
     role: "img",
   });
-  const svg = svgEl("svg", { viewBox: "0 0 12 12", width: "10", height: "10", "aria-hidden": "true" });
+  const svg = svgEl("svg", { viewBox: "0 0 18 18", "aria-hidden": "true" });
   if (level === "ok") {
-    svg.appendChild(svgEl("circle", { cx: "6", cy: "6", r: "4.5", fill: "currentColor" }));
-  } else if (level === "error") {
-    svg.appendChild(svgEl("rect", { x: "1.8", y: "1.8", width: "8.4", height: "8.4", rx: "1.8", fill: "currentColor" }));
+    svg.appendChild(svgEl("path", { ...stroked, d: "M4 9.5 7.5 13 14 5.5", "stroke-width": "2" }));
+  } else if (level === "error" || level === "todo") {
+    svg.appendChild(svgEl("path", { ...stroked, d: "M9 2 16.5 15.5H1.5Z", fill: "currentColor", "stroke-width": "1.5" }));
+    svg.appendChild(svgEl("path", { ...stroked, class: "diag-bang", d: "M9 6.5v4M9 13.100v.1", "stroke-width": "1.9" }));
   } else {
-    svg.appendChild(
-      svgEl("circle", { cx: "6", cy: "6", r: "4", fill: "none", stroke: "currentColor", "stroke-width": "1.6" }),
-    );
+    svg.appendChild(svgEl("circle", { ...stroked, cx: "9", cy: "9", r: "5", "stroke-width": "1.6", "stroke-dasharray": "2.6 2.6" }));
   }
   wrap.appendChild(svg);
   return wrap;
@@ -225,20 +230,6 @@ export function diagDot(level: "ok" | "error" | "unknown", label: string): HTMLE
 
 export function spinnerEl(): HTMLElement {
   return el("span", { className: "spinner", ariaHidden: "true" });
-}
-
-export function setButtonBusy(btn: HTMLButtonElement, busy: boolean): void {
-  btn.disabled = busy;
-  const existing = btn.querySelector(":scope > .spinner");
-  if (busy) {
-    btn.classList.add("is-busy");
-    if (!existing) {
-      btn.insertBefore(spinnerEl(), btn.firstChild);
-    }
-  } else {
-    btn.classList.remove("is-busy");
-    if (existing) existing.remove();
-  }
 }
 
 export function applyButtonLockState(btn: HTMLButtonElement, locked: boolean, showSpinner: boolean): void {
@@ -366,7 +357,7 @@ export function showConfirmModal(opts: ConfirmModalOptions): Promise<ConfirmModa
     if (opts.checkboxLabel) {
       checkboxInput = el("input", { type: "checkbox", checked: Boolean(opts.checkboxDefault) });
       dialog.appendChild(
-        el("label", { className: "checkbox-row modal-checkbox" }, checkboxInput, el("span", { text: opts.checkboxLabel })),
+        el("label", { className: "check-row modal-checkbox" }, checkboxInput, el("span", { text: opts.checkboxLabel })),
       );
     }
 
@@ -431,32 +422,35 @@ export function showConfirmModal(opts: ConfirmModalOptions): Promise<ConfirmModa
   });
 }
 
-export function scheduleClampCheck(textEl: HTMLElement, toggleBtn: HTMLButtonElement, isExpanded: boolean): void {
-  if (isExpanded) {
-    textEl.classList.remove("line-clamp-3");
-    toggleBtn.hidden = false;
-    toggleBtn.textContent = "收起";
-    return;
-  }
+const clampToggles = new WeakMap<HTMLElement, HTMLButtonElement>();
+
+/** Cut a text after three lines unless it was opened. `measureClamps` shows the button where that cut anything. */
+export function clampText(textEl: HTMLElement, toggleBtn: HTMLButtonElement, isExpanded: boolean): void {
+  toggleBtn.textContent = isExpanded ? "收起" : "展开";
+  toggleBtn.hidden = !isExpanded;
+  if (isExpanded) return;
   textEl.classList.add("line-clamp-3");
-  toggleBtn.textContent = "展开";
-  toggleBtn.hidden = true;
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(() => {
-      if (!textEl.isConnected || !toggleBtn.isConnected) return;
-      const overflowing = textEl.scrollHeight > textEl.clientHeight + 2;
-      toggleBtn.hidden = !overflowing;
-    });
+  clampToggles.set(textEl, toggleBtn);
+}
+
+/**
+ * Only a text that is laid out can be measured. Done as part of the render, and not a frame later,
+ * so that nothing below jumps and the focus can return to the button.
+ */
+export function measureClamps(container: HTMLElement): void {
+  for (const textEl of container.querySelectorAll<HTMLElement>(".line-clamp-3")) {
+    const toggleBtn = clampToggles.get(textEl);
+    if (toggleBtn) toggleBtn.hidden = textEl.scrollHeight <= textEl.clientHeight + 2;
   }
 }
 
-export interface SavedFocus {
+interface SavedFocus {
   key: string;
   selStart: number | null;
   selEnd: number | null;
 }
 
-export function captureFocus(container: HTMLElement): SavedFocus | null {
+function captureFocus(container: HTMLElement): SavedFocus | null {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement) || !container.contains(active)) return null;
   const key = active.getAttribute("data-focus-key");
@@ -469,32 +463,58 @@ export function captureFocus(container: HTMLElement): SavedFocus | null {
   };
 }
 
-export function restoreFocus(
-  container: HTMLElement,
-  saved: SavedFocus | null,
-  withProgrammaticFocus?: (fn: () => void) => void,
-): void {
-  if (!saved) return;
+/** False when there is nothing by that key, or nothing that can take the focus now. */
+function restoreFocus(container: HTMLElement, saved: SavedFocus): boolean {
   const target = container.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(saved.key)}"]`);
-  if (!target) return;
-  const doFocus = (): void => {
-    target.focus({ preventScroll: true });
-    if (
-      (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
-      saved.selStart !== null &&
-      saved.selEnd !== null
-    ) {
-      try {
-        target.setSelectionRange(saved.selStart, saved.selEnd);
-      } catch {
-        // Non-selectable input types ignore setSelectionRange.
-      }
+  if (!target) return false;
+  target.focus({ preventScroll: true });
+  if (document.activeElement !== target) return false;
+  if (
+    (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) &&
+    saved.selStart !== null &&
+    saved.selEnd !== null
+  ) {
+    try {
+      target.setSelectionRange(saved.selStart, saved.selEnd);
+    } catch {
+      // Non-selectable input types ignore setSelectionRange.
     }
-  };
-  if (withProgrammaticFocus) {
-    withProgrammaticFocus(doFocus);
-  } else {
-    doFocus();
+  }
+  return true;
+}
+
+/**
+ * Keeps the focus where the reader left it although a render replaces every element. The button
+ * just pressed is locked until its work is done, and then often gone: the focus waits for it, and
+ * goes to what tells the outcome if it does not come back.
+ */
+export class FocusKeeper {
+  private wanted: SavedFocus | null = null;
+
+  constructor(
+    private readonly container: HTMLElement,
+    private readonly insteadOf: (key: string) => string | null = () => null,
+  ) {}
+
+  /** Before the old elements go. */
+  capture(): void {
+    const active = document.activeElement;
+    // With the focus nowhere, what an earlier render was waiting for still counts.
+    if (active && active !== document.body) this.wanted = captureFocus(this.container);
+    // Unless the reader went on to the chat meanwhile: pulling them back would swallow what they type.
+    else if (!document.hasFocus()) this.wanted = null;
+  }
+
+  /** After the new ones are there. `busy` while an action is still at work. */
+  restore(busy: boolean): void {
+    const saved = this.wanted;
+    if (!saved) return;
+    if (!restoreFocus(this.container, saved)) {
+      if (busy) return;
+      const key = this.insteadOf(saved.key);
+      if (key) restoreFocus(this.container, { key, selStart: null, selEnd: null });
+    }
+    this.wanted = null;
   }
 }
 

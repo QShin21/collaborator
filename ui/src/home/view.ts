@@ -1,18 +1,24 @@
 import {
   applyButtonLockState,
-  captureFocus,
   clearChildren,
   copyPlainText,
   diagDot,
   el,
-  restoreFocus,
+  fieldError,
+  FocusKeeper,
+  seatMark,
   showConfirmModal,
+  verdictMark,
+  type ChildNodeSpec,
 } from "../dom";
 import type { Bridge } from "../bridge";
 import { BusyLock, RenderScheduler } from "../render-guard";
 import type { SupervisorSettings } from "../types";
 import { HomeController, type HomeControllerState } from "./controller";
 import {
+  HOOKS_HINT,
+  NO_HOOKS,
+  NO_HOOKS_HINT,
   buildDiagnosticsVM,
   buildRecentThreadsVM,
   buildSupervisorCardVM,
@@ -26,6 +32,19 @@ import {
   WILL_SEND_ITEMS,
   type HomeTab,
 } from "./viewmodel";
+
+/** The stages of the first setup, as they are written along its course. */
+const SETUP_STAGES = ["选谁来监督", "确认发送内容", "强度和花费"];
+
+/** One named group of settings: the name in its own column where there is room for it. */
+function settingGroup(title: string, ...body: ChildNodeSpec[]): HTMLElement {
+  return el(
+    "section",
+    { className: "setting" },
+    el("h2", { className: "setting-title", text: title }),
+    el("div", { className: "setting-body" }, ...body),
+  );
+}
 
 export interface HomeViewOptions {
   container: HTMLElement;
@@ -42,8 +61,10 @@ export class HomeView {
   private readonly standalone: boolean;
   private readonly scheduler: RenderScheduler;
   private readonly busy = new BusyLock();
+  private readonly focus: FocusKeeper;
 
   private latestState: HomeControllerState | null = null;
+  private shownStep: number | null = null;
   private priceTableOpen = false;
   private addingDirMode: "none" | "setup" | "settings" = "none";
   private dirDraft = "";
@@ -62,6 +83,7 @@ export class HomeView {
     this.container = options.container;
     this.bridge = options.bridge;
     this.standalone = options.standalone;
+    this.focus = new FocusKeeper(this.container);
     this.scheduler = new RenderScheduler(() => {
       if (this.latestState) {
         this.renderNow(this.latestState);
@@ -105,7 +127,7 @@ export class HomeView {
   }
 
   private renderNow(state: HomeControllerState): void {
-    const savedFocus = captureFocus(this.container);
+    this.focus.capture();
     const scrollParent = document.scrollingElement;
     const savedScroll = scrollParent ? scrollParent.scrollTop : 0;
 
@@ -125,8 +147,9 @@ export class HomeView {
       root.appendChild(
         el(
           "div",
-          { className: "empty-state-block" },
-          el("p", { className: "empty-state-text", text: state.loadError }),
+          { className: "standalone" },
+          el("h1", { className: "verdict", text: "没能读到内容" }),
+          el("p", { className: "standalone-text", text: state.loadError }),
           el(
             "div",
             { className: "action-row" },
@@ -148,11 +171,11 @@ export class HomeView {
         ),
       );
       this.container.appendChild(root);
-      restoreFocus(this.container, savedFocus, (fn) => this.scheduler.withProgrammaticFocus(fn));
+      this.scheduler.withProgrammaticFocus(() => this.focus.restore(this.busy.isAnyLocked));
       return;
     }
 
-    const body = el("div", { className: "home-body" });
+    const body = el("div", { className: `home-body home-${state.activeTab}` });
     if (state.activeTab === "setup") {
       body.appendChild(this.renderSetupTab(state));
     } else if (state.activeTab === "settings") {
@@ -174,13 +197,21 @@ export class HomeView {
     } else if (scrollParent) {
       scrollParent.scrollTop = savedScroll;
     }
-    restoreFocus(this.container, savedFocus, (fn) => this.scheduler.withProgrammaticFocus(fn));
+    this.scheduler.withProgrammaticFocus(() => this.focus.restore(this.busy.isAnyLocked));
+
+    // The next step of the setup is a new page: read it from its title on.
+    const step = state.activeTab === "setup" ? state.setupStep : null;
+    if (step !== null && this.shownStep !== null && step !== this.shownStep) {
+      if (scrollParent) scrollParent.scrollTop = 0;
+      root.querySelector<HTMLElement>(".wizard-title")?.focus({ preventScroll: true });
+    }
+    this.shownStep = step;
   }
 
   private renderSkeleton(): HTMLElement {
     return el(
       "div",
-      { className: "skeleton-stack", ariaLabel: "正在加载" },
+      { className: "home-body skeleton-stack", ariaLabel: "正在加载" },
       el("div", { className: "skeleton-bar w-45" }),
       el("div", { className: "skeleton-bar w-100" }),
       el("div", { className: "skeleton-bar w-80" }),
@@ -222,30 +253,53 @@ export class HomeView {
       ariaLive: "polite",
     });
 
-    return el("div", { className: "home-header" }, tabList, toast);
+    // A single tab leads nowhere: during the first setup only its result messages stand here.
+    return el(
+      "div",
+      { className: "home-header" },
+      el("div", { className: tabs.length > 1 ? "home-bar" : "home-bar is-bare" }, tabs.length > 1 ? tabList : null, toast),
+    );
   }
 
   // ---- Supervisor Cards (9.1 & 9.5) ---------------------------------------------------------
 
-  private renderSupervisorCards(supervisors: SupervisorSettings[], state: HomeControllerState): HTMLElement {
-    const list = el("div", { className: "supervisor-list" });
+  /** `mayLead`: a new address that waits for consent is the thing to settle on this page. */
+  private renderSupervisorCards(
+    supervisors: SupervisorSettings[],
+    state: HomeControllerState,
+    mayLead: boolean,
+  ): HTMLElement {
+    const list = el("div", { className: "seat-cards" });
+    const leading = mayLead ? this.firstOpenConsent(supervisors, state) : undefined;
     for (const sup of supervisors) {
       const runtime = state.seatModels[sup.seat];
       const vm = buildSupervisorCardVM(sup, runtime, state.seatCardErrors[sup.seat] ?? null);
+      const chosen = vm.state === "models_chosen" || vm.state === "ready";
 
       const card = el(
         "div",
-        { className: "card supervisor-card" },
+        { className: "seat-card" },
         el(
           "div",
-          { className: "supervisor-head" },
-          el("div", { className: "supervisor-title", text: vm.title }),
-          el("div", {
-            className: vm.statusIsError ? "supervisor-status is-error" : "supervisor-status",
-            text: vm.statusText,
-          }),
+          { className: "seat-card-head" },
+          seatMark(vm),
+          el(
+            "h3",
+            { className: "seat-card-name" },
+            vm.name,
+            vm.seatLabel ? el("span", { className: "muted-text", text: vm.seatLabel }) : null,
+          ),
         ),
-        vm.hostLine ? el("div", { className: "supervisor-host muted-text", text: vm.hostLine }) : null,
+        el(
+          "div",
+          { className: "muted-text" },
+          vm.kindLabel ? el("div", { text: vm.kindLabel }) : null,
+          vm.hostLine ? el("div", { text: vm.hostLine }) : null,
+        ),
+        el("div", {
+          className: vm.statusIsError ? "seat-status is-error" : chosen ? "seat-status is-chosen" : "seat-status",
+          text: vm.statusText,
+        }),
       );
 
       if (vm.showOpenKeyButton) {
@@ -297,7 +351,7 @@ export class HomeView {
           const retryGroup = `seat-models-retry:${sup.seat}`;
           const retryBtn = this.lockedButton(retryGroup, "retry", {
             type: "button",
-            className: "btn btn-sm",
+            className: "btn",
             text: "重新测试",
             focusKey: `sup:models-retry:${sup.seat}`,
             onClick: () =>
@@ -319,7 +373,7 @@ export class HomeView {
               { className: "action-row" },
               el("button", {
                 type: "button",
-                className: "link-btn",
+                className: "text-btn",
                 text: "展开确认发送范围",
                 focusKey: `sup:consent-expand:${sup.seat}`,
                 onClick: () => this.controller.toggleConsentCollapsed(sup.seat, false),
@@ -330,7 +384,7 @@ export class HomeView {
           const consentGroup = `consent:${sup.seat}`;
           const agreeBtn = this.lockedButton(consentGroup, "agree", {
             type: "button",
-            className: "btn btn-primary",
+            className: sup.seat === leading ? "btn btn-primary" : "btn btn-tint",
             text: "同意发送到新地址",
             focusKey: `sup:consent-agree:${sup.seat}`,
             onClick: () => void this.runLocked(consentGroup, "agree", () => this.controller.consentSeat(sup.seat)),
@@ -346,15 +400,19 @@ export class HomeView {
             el(
               "div",
               { className: "consent-box" },
-              el("p", { className: "consent-note", text: "确认之前不会向这个地址发送任何对话。" }),
+              el("p", { text: "确认之前不会向这个地址发送任何对话。" }),
               el(
                 "div",
-                { className: "consent-hosts" },
+                null,
                 el("div", { text: `原地址：${vm.oldHostText}` }),
-                el("div", { text: `新地址：${vm.newHostText}` }),
+                el("div", null, el("strong", { text: `新地址：${vm.newHostText}` })),
               ),
-              el("div", { className: "consent-list-title", text: "会发送" }),
-              el("ul", { className: "bullet-list" }, ...WILL_SEND_ITEMS.map((item) => el("li", { text: item }))),
+              el(
+                "div",
+                null,
+                el("h4", { className: "consent-title", text: "会发送" }),
+                el("ul", { className: "bullet-list" }, ...WILL_SEND_ITEMS.map((item) => el("li", { text: item }))),
+              ),
               el("div", { className: "action-row" }, agreeBtn, skipBtn),
             ),
           );
@@ -367,6 +425,10 @@ export class HomeView {
       list.appendChild(card);
     }
     return list;
+  }
+
+  private firstOpenConsent(supervisors: SupervisorSettings[], state: HomeControllerState): number | undefined {
+    return supervisors.find((s) => s.state === "needs_consent" && !state.collapsedConsentSeats[s.seat])?.seat;
   }
 
   private renderModelSelect(
@@ -412,7 +474,7 @@ export class HomeView {
     }
     select.value = currentValue;
 
-    return el("label", { className: "field-block" }, el("span", { className: "field-label", text: label }), select);
+    return el("label", { className: "field" }, el("span", { className: "field-label", text: label }), el("span", { className: "picker" }, select));
   }
 
   // ---- Setup Wizard (9.2) -------------------------------------------------------------------
@@ -424,38 +486,59 @@ export class HomeView {
     return this.renderSetupStep1(state);
   }
 
+  /** Where the setup stands on its way: sailed so far, here, still ahead. */
+  private renderSetupPage(at: number, title: string, ...body: ChildNodeSpec[]): HTMLElement {
+    return el(
+      "div",
+      { className: "wizard" },
+      el(
+        "ol",
+        { className: at > SETUP_STAGES.length ? "wizard-course is-arrived" : "wizard-course" },
+        ...SETUP_STAGES.map((name, idx) => {
+          const step = idx + 1;
+          return el("li", {
+            className: step < at ? "is-done" : step === at ? "is-here" : undefined,
+            text: name,
+            attrs: step === at ? { "aria-current": "step" } : undefined,
+          });
+        }),
+      ),
+      el("h2", { className: "wizard-title", text: title, tabIndex: -1, focusKey: "setup:title" }),
+      ...body,
+    );
+  }
+
   private renderSetupStep1(state: HomeControllerState): HTMLElement {
     const supervisors = Array.isArray(state.settings?.supervisors) ? state.settings.supervisors : [];
     const canNext = canAdvanceSetupStep1(state.settings);
+    // One filled button on the page, on the thing to do now.
+    const consentLeads = !canNext && this.firstOpenConsent(supervisors, state) !== undefined;
     const keyBtn = this.lockedButton("setup-open-key", "open", {
       type: "button",
-      className: "btn btn-primary",
+      className: canNext || consentLeads ? "btn" : "btn btn-primary",
       text: "打开密钥设置窗口",
       focusKey: "setup:open-key",
       onClick: () => void this.runLocked("setup-open-key", "open", () => this.controller.openKeyWindow()),
     });
 
-    return el(
-      "div",
-      { className: "wizard-step" },
-      el("h2", { className: "section-heading", text: "第 1 步 选谁来监督" }),
+    return this.renderSetupPage(
+      1,
+      "第 1 步 选谁来监督",
       el("p", {
-        className: "body-text",
         text: "Collaborator 会请外部模型检查你和 GPT 的对话。配一家或两家都可以：两家能互相印证，一家更省钱。密钥由你自己提供，费用由对应的服务商向你收取。",
       }),
       el("p", {
-        className: "body-text",
         text: "点击下方按钮会打开 Collaborator 的 Windows 密钥设置窗口。密钥保存在 Windows 凭据管理器中，无需在聊天里输入。保存后请回到这里继续。",
       }),
       el("div", { className: "action-row" }, keyBtn),
-      state.openKeyError ? el("div", { className: "field-error", text: state.openKeyError }) : null,
-      supervisors.length > 0 ? this.renderSupervisorCards(supervisors, state) : null,
+      fieldError(state.openKeyError),
+      supervisors.length > 0 ? this.renderSupervisorCards(supervisors, state, consentLeads) : null,
       el(
         "div",
         { className: "wizard-footer" },
         el("button", {
           type: "button",
-          className: "btn btn-primary",
+          className: canNext ? "btn btn-primary" : "btn",
           text: "下一步",
           focusKey: "setup:step1-next",
           disabled: !canNext,
@@ -478,32 +561,35 @@ export class HomeView {
       },
     );
 
-    return el(
-      "div",
-      { className: "wizard-step" },
-      el("h2", { className: "section-heading", text: "第 2 步 确认哪些内容会发出去" }),
-      el("p", { className: "body-text", text: "开启后，下面这些内容会发送到你配置的服务地址。" }),
-      el("h3", { className: "sub-heading", text: "会发送" }),
-      el("ul", { className: "bullet-list" }, ...WILL_SEND_ITEMS.map((item) => el("li", { text: item }))),
-      el("h3", { className: "sub-heading", text: "不会主动读取并发送" }),
-      el("ul", { className: "bullet-list" }, ...WILL_NOT_READ_ITEMS.map((item) => el("li", { text: item }))),
-      el("h3", { className: "sub-heading", text: "不会发送" }),
-      el("ul", { className: "bullet-list" }, ...WILL_NOT_SEND_ITEMS.map((item) => el("li", { text: item }))),
-      el("p", {
-        className: "notice-strip",
-        text: "聊天和命令输出中可能含有敏感信息。自动隐藏无法保证识别所有敏感内容。",
-      }),
-      targets.length > 0
-        ? el(
-            "div",
-            { className: "field-block" },
-            el("div", { className: "sub-heading", text: "发往" }),
-            el("ul", { className: "bullet-list" }, ...targets.map((t) => el("li", { text: `${t.name}：${t.host}` }))),
-          )
-        : null,
+    const listed = (title: string, items: readonly string[], className: string): HTMLElement =>
+      el(
+        "div",
+        { className: "scope" },
+        el("h3", { className: "scope-title", text: title }),
+        el("ul", { className }, ...items.map((item) => el("li", { text: item }))),
+      );
+
+    return this.renderSetupPage(
+      2,
+      "第 2 步 确认哪些内容会发出去",
+      el("p", { text: "开启后，下面这些内容会发送到你配置的服务地址。" }),
+      el(
+        "div",
+        { className: "scopes" },
+        listed("会发送", WILL_SEND_ITEMS, "scope-list is-sent"),
+        targets.length > 0
+          ? listed(
+              "发往",
+              targets.map((t) => `${t.name}：${t.host}`),
+              "scope-list",
+            )
+          : null,
+        listed("不会主动读取并发送", WILL_NOT_READ_ITEMS, "scope-list is-kept"),
+        listed("不会发送", WILL_NOT_SEND_ITEMS, "scope-list is-kept"),
+      ),
       el(
         "label",
-        { className: "checkbox-row" },
+        { className: "check-row" },
         el("input", {
           type: "checkbox",
           checked: state.setupIncludeExisting,
@@ -515,22 +601,27 @@ export class HomeView {
       ),
       el(
         "div",
-        { className: "field-block" },
-        el("div", { className: "sub-heading", text: "排除项目（可选）" }),
-        excludeBlock,
+        null,
+        el("h3", { className: "scope-title", text: "不监督的项目（可选）" }),
         el("p", { className: "muted-text", text: "这些目录下的对话不会被读取，也不会发送。" }),
+        excludeBlock,
       ),
       el(
-        "label",
-        { className: "checkbox-row consent-agree-row" },
-        el("input", {
-          type: "checkbox",
-          checked: state.setupConsentChecked,
-          focusKey: "setup:consent",
-          onChange: (e) =>
-            this.controller.updateSetupDraft({ consentChecked: (e.target as HTMLInputElement).checked }),
-        }),
-        el("span", { text: "我已了解以上内容，同意发送" }),
+        "div",
+        { className: "wizard-consent" },
+        el("p", { text: "聊天和命令输出中可能含有敏感信息。自动隐藏无法保证识别所有敏感内容。" }),
+        el(
+          "label",
+          { className: "check-row" },
+          el("input", {
+            type: "checkbox",
+            checked: state.setupConsentChecked,
+            focusKey: "setup:consent",
+            onChange: (e) =>
+              this.controller.updateSetupDraft({ consentChecked: (e.target as HTMLInputElement).checked }),
+          }),
+          el("strong", { text: "我已了解以上内容，同意发送" }),
+        ),
       ),
       el(
         "div",
@@ -563,48 +654,23 @@ export class HomeView {
       onClick: () => void this.runLocked("setup-submit", "submit", () => this.controller.submitSetupStep3()),
     });
 
-    return el(
-      "div",
-      { className: "wizard-step" },
-      el("h2", { className: "section-heading", text: "第 3 步 看多细、花多少、怎么带回" }),
-      el(
-        "div",
-        { className: "field-block" },
-        el("div", { className: "sub-heading", text: "监督强度" }),
-        el(
-          "div",
-          { className: "radio-group" },
-          ...INTENSITY_OPTIONS.map((opt) =>
-            el(
-              "label",
-              { className: "radio-card" },
-              el("input", {
-                type: "radio",
-                name: "setup-intensity",
-                value: opt.value,
-                checked: state.setupIntensity === opt.value,
-                focusKey: `setup:intensity:${opt.value}`,
-                onChange: () => this.controller.updateSetupDraft({ intensity: opt.value }),
-              }),
-              el(
-                "div",
-                { className: "radio-body" },
-                el("div", { className: "radio-title", text: opt.label }),
-                el("div", { className: "muted-text", text: opt.description }),
-              ),
-            ),
-          ),
+    return this.renderSetupPage(
+      3,
+      "第 3 步 看多细、花多少、怎么带回",
+      settingGroup(
+        "监督强度",
+        this.renderIntensity("setup", state.setupIntensity, (value) =>
+          this.controller.updateSetupDraft({ intensity: value }),
         ),
       ),
-      el(
-        "label",
-        { className: "field-block" },
-        el("span", { className: "sub-heading", text: "每日预算" }),
+      settingGroup(
+        "每日上限",
         el("input", {
           type: "text",
-          className: "text-input narrow-input",
+          className: "text-input wizard-budget",
           value: state.setupDailyBudget,
-          placeholder: "不限",
+          placeholder: "不限（美元）",
+          ariaLabel: "每日上限",
           focusKey: "setup:daily-budget",
           attrs: { inputmode: "decimal" },
           onInput: (e) => {
@@ -612,12 +678,10 @@ export class HomeView {
             this.controller.updateSetupDraft({ dailyBudget: (e.target as HTMLInputElement).value }, true);
           },
         }),
-        el("span", { className: "muted-text", text: "单位是美元，按各家公开价格估算，和实际账单会有出入。不填表示不限。" }),
+        el("p", { className: "muted-text", text: "单位是美元，按各家公开价格估算，和实际账单会有出入。不填表示不限。" }),
       ),
-      el(
-        "div",
-        { className: "field-block" },
-        el("div", { className: "sub-heading", text: "把结论带回 GPT" }),
+      settingGroup(
+        "把结论带回 GPT",
         this.renderToggleRow(
           "自动转达",
           "你发送下一条消息时，Collaborator 会自动把尚未处理的评审意见附给 GPT。你可以在面板里查看转达内容。",
@@ -633,7 +697,7 @@ export class HomeView {
           (checked) => this.controller.updateSetupDraft({ autoGate: checked }),
         ),
       ),
-      state.setupStep3Error ? el("div", { className: "field-error", text: state.setupStep3Error }) : null,
+      fieldError(state.setupStep3Error),
       el(
         "div",
         { className: "wizard-footer" },
@@ -650,58 +714,38 @@ export class HomeView {
   }
 
   private renderSetupDone(state: HomeControllerState): HTMLElement {
-    const hooksBlock = el("div", { className: "done-hooks" });
-    if (state.setupHooksLoading) {
-      hooksBlock.appendChild(el("p", { className: "muted-text", text: "正在检查钩子状态…" }));
-    } else if (state.setupHooksHealth) {
-      const h = state.setupHooksHealth;
-      if (h.ok) {
-        const total = h.total ?? 0;
-        const trusted = h.trusted ?? 0;
-        if (trusted >= total) {
-          hooksBlock.appendChild(el("p", { className: "body-text", text: `钩子已信任 ${trusted}/${total}` }));
-        } else {
-          hooksBlock.appendChild(
-            el(
-              "div",
-              { className: "notice-strip" },
-              el("div", { text: `还有 ${total - trusted} 个钩子等待审阅` }),
-              el("div", {
-                text: "在 ChatGPT 里点击输入框附近的“Review hooks”，或打开“设置 > Hooks”，逐个查看并信任。",
-              }),
-            ),
-          );
-        }
-      } else if (h.reason) {
-        hooksBlock.appendChild(el("p", { className: "muted-text", text: h.reason }));
-      }
-    }
-
-    return el(
-      "div",
-      { className: "wizard-step" },
-      el("h2", { className: "section-heading", text: "设置已完成。" }),
-      hooksBlock,
-      el("p", {
-        className: "body-text",
-        text: "请打开一条在本机运行的对话，在对话里打开 Collaborator 面板。由云端协调的对话暂不支持。",
-      }),
-      el("p", {
-        className: "body-text",
-        text: "Collaborator 会随 Windows 登录在后台启动，可以在“设置”里关掉。",
-      }),
+    return this.renderSetupPage(
+      SETUP_STAGES.length + 1,
+      "设置已完成。",
+      this.renderSetupHooks(state),
+      el("p", { text: "请打开一条在本机运行的对话，在对话里打开 Collaborator 面板。由云端协调的对话暂不支持。" }),
+      el("p", { text: "Collaborator 会随 Windows 登录在后台启动，可以在“设置”里关掉。" }),
       el(
         "div",
-        { className: "action-row" },
+        null,
         el("button", {
           type: "button",
-          className: "link-btn",
+          className: "text-btn",
           text: "重新走一遍首次设置",
           focusKey: "setup:restart",
           onClick: () => this.controller.restartSetupWizard(),
         }),
       ),
     );
+  }
+
+  private renderSetupHooks(state: HomeControllerState): HTMLElement | null {
+    if (state.setupHooksLoading) return el("p", { className: "muted-text", text: "正在检查钩子状态…" });
+    const h = state.setupHooksHealth;
+    if (!h) return null;
+    if (!h.ok) return h.reason ? el("p", { className: "muted-text", text: h.reason }) : null;
+    const total = h.total ?? 0;
+    const trusted = h.trusted ?? 0;
+    const warn = (title: string, hint: string): HTMLElement =>
+      el("div", { className: "notice notice-warn" }, el("strong", { text: title }), el("p", { text: hint }));
+    if (total === 0) return warn(NO_HOOKS, NO_HOOKS_HINT);
+    if (trusted >= total) return el("p", { text: `钩子已信任 ${trusted}/${total}` });
+    return warn(`还有 ${total - trusted} 个钩子等待审阅`, HOOKS_HINT);
   }
 
   // ---- Settings Tab (9.3) -------------------------------------------------------------------
@@ -745,8 +789,8 @@ export class HomeView {
 
     const priceDetails = el(
       "details",
-      { className: "price-details" },
-      el("summary", { className: "link-summary", text: "调整估算用的价格", focusKey: "settings:price-summary" }),
+      { className: "fold price-details" },
+      el("summary", { className: "fold-summary", text: "调整估算用的价格", focusKey: "settings:price-summary" }),
     );
     priceDetails.open = this.priceTableOpen;
     priceDetails.addEventListener("toggle", () => {
@@ -774,7 +818,7 @@ export class HomeView {
 
         const inInput = el("input", {
           type: "text",
-          className: "text-input price-input",
+          className: "text-input",
           value: this.inputDrafts.has(inKey) ? this.inputDrafts.get(inKey)! : serverIn,
           ariaLabel: `${row.model} 输入价`,
           focusKey: inKey,
@@ -785,7 +829,7 @@ export class HomeView {
         });
         const outInput = el("input", {
           type: "text",
-          className: "text-input price-input",
+          className: "text-input",
           value: this.inputDrafts.has(outKey) ? this.inputDrafts.get(outKey)! : serverOut,
           ariaLabel: `${row.model} 输出价`,
           focusKey: outKey,
@@ -833,70 +877,74 @@ export class HomeView {
             "div",
             { className: "price-item" },
             el("div", { className: "price-row" }, el("span", { className: "price-model", text: row.model }), inInput, outInput),
-            row.known === false && row.note ? el("div", { className: "muted-text price-note", text: row.note }) : null,
-            state.fieldErrors[`price:${row.model}`]
-              ? el("div", { className: "field-error", text: state.fieldErrors[`price:${row.model}`] })
-              : null,
+            row.known === false && row.note ? el("div", { className: "muted-text", text: row.note }) : null,
+            fieldError(state.fieldErrors[`price:${row.model}`]),
           ),
         );
       }
       priceDetails.appendChild(tableWrap);
     }
 
+    const reviewers = settingGroup(
+      "监督方",
+      supervisors.length > 0
+        ? this.renderSupervisorCards(supervisors, state, true)
+        : el("p", { className: "muted-text", text: "还没有配置监督方。" }),
+      el("div", null, manageKeyBtn),
+      fieldError(state.openKeyError),
+    );
+    reviewers.setAttribute("data-anchor", "supervisors");
+
+    const budget = settingGroup(
+      "预算",
+      el(
+        "div",
+        { className: "budget-fields" },
+        this.renderDeferredTextInput(
+          "每日上限",
+          s.daily_budget_usd != null ? String(s.daily_budget_usd) : "",
+          "不限（美元）",
+          "settings:daily-budget",
+          async (raw) => {
+            const val = raw.trim() === "" ? null : raw.trim();
+            return this.controller.saveSetting("daily_budget_usd", { daily_budget_usd: val });
+          },
+          state.fieldErrors["daily_budget_usd"],
+        ),
+        this.renderDeferredTextInput(
+          "每条对话上限",
+          s.thread_budget_usd != null ? String(s.thread_budget_usd) : "",
+          "不限（美元）",
+          "settings:thread-budget",
+          async (raw) => {
+            const val = raw.trim() === "" ? null : raw.trim();
+            return this.controller.saveSetting("thread_budget_usd", { thread_budget_usd: val });
+          },
+          state.fieldErrors["thread_budget_usd"],
+        ),
+      ),
+      el("p", {
+        className: "muted-text",
+        text: "达到上限后，自动检查和手动评审都会停下，调高上限后继续。本机仍会记录进展。",
+      }),
+      priceDetails,
+    );
+    budget.setAttribute("data-anchor", "budget");
+
     return el(
       "div",
-      { className: "settings-stack" },
-      el(
-        "section",
-        { className: "settings-group", attrs: { "data-anchor": "supervisors" } },
-        el("h2", { className: "section-heading", text: "监督方" }),
-        supervisors.length > 0
-          ? this.renderSupervisorCards(supervisors, state)
-          : el("p", { className: "muted-text", text: "还没有配置监督方。" }),
-        el("div", { className: "action-row" }, manageKeyBtn),
-        state.openKeyError ? el("div", { className: "field-error", text: state.openKeyError }) : null,
+      { className: "settings" },
+      reviewers,
+      settingGroup(
+        "监督强度",
+        this.renderIntensity("settings", s.intensity, async (value, input) => {
+          const ok = await this.controller.saveSetting("intensity", { intensity: value });
+          if (!ok) input.checked = s.intensity === value;
+        }),
+        fieldError(state.fieldErrors["intensity"]),
       ),
-
-      el(
-        "section",
-        { className: "settings-group" },
-        el("h2", { className: "section-heading", text: "监督强度" }),
-        el(
-          "div",
-          { className: "radio-group" },
-          ...INTENSITY_OPTIONS.map((opt) =>
-            el(
-              "label",
-              { className: "radio-card" },
-              el("input", {
-                type: "radio",
-                name: "settings-intensity",
-                value: opt.value,
-                checked: s.intensity === opt.value,
-                focusKey: `settings:intensity:${opt.value}`,
-                onChange: async (e) => {
-                  const ok = await this.controller.saveSetting("intensity", { intensity: opt.value });
-                  if (!ok) {
-                    (e.target as HTMLInputElement).checked = s.intensity === opt.value;
-                  }
-                },
-              }),
-              el(
-                "div",
-                { className: "radio-body" },
-                el("div", { className: "radio-title", text: opt.label }),
-                el("div", { className: "muted-text", text: opt.description }),
-              ),
-            ),
-          ),
-        ),
-        state.fieldErrors["intensity"] ? el("div", { className: "field-error", text: state.fieldErrors["intensity"] }) : null,
-      ),
-
-      el(
-        "section",
-        { className: "settings-group" },
-        el("h2", { className: "section-heading", text: "把结论带回 GPT" }),
+      settingGroup(
+        "把结论带回 GPT",
         this.renderToggleRow(
           "自动转达",
           "你发送下一条消息时，Collaborator 会自动把尚未处理的评审意见附给 GPT。你可以在面板里查看转达内容。",
@@ -931,109 +979,104 @@ export class HomeView {
           state.fieldErrors["notify_every_relay"],
         ),
       ),
+      budget,
 
+      // Set once and seldom touched again.
       el(
-        "section",
-        { className: "settings-group", attrs: { "data-anchor": "budget" } },
-        el("h2", { className: "section-heading", text: "预算" }),
-        this.renderDeferredTextInput(
-          "每日上限",
-          s.daily_budget_usd != null ? String(s.daily_budget_usd) : "",
-          "不限（美元）",
-          "settings:daily-budget",
-          async (raw) => {
-            const val = raw.trim() === "" ? null : raw.trim();
-            return this.controller.saveSetting("daily_budget_usd", { daily_budget_usd: val });
-          },
-          state.fieldErrors["daily_budget_usd"],
+        "div",
+        { className: "settings-minor" },
+        settingGroup(
+          "不监督的项目",
+          this.renderExcludedDirsEditor(
+            excludedDirs,
+            "settings",
+            async (nextDirs) => {
+              await this.controller.saveSetting("excluded_dirs", { excluded_dirs: nextDirs });
+            },
+            async (dir, triggerBtn) => {
+              const res = await showConfirmModal({
+                message: "之后这个目录下的对话会被监督。之前的内容默认不会补发。",
+                checkboxLabel: "同时检查之前的对话",
+                checkboxDefault: false,
+                confirmLabel: "移除",
+                cancelLabel: "取消",
+                triggerEl: triggerBtn,
+                returnFocusKey: triggerBtn.getAttribute("data-focus-key"),
+                fallbackFocusKey: "dir:add-btn:settings",
+              });
+              if (!res.confirmed) return;
+              await this.controller.saveSetting("excluded_dirs", {
+                excluded_dirs: excludedDirs.filter((d) => d !== dir),
+                backfill_excluded: res.checked,
+              });
+            },
+          ),
+          fieldError(state.fieldErrors["excluded_dirs"]),
         ),
-        this.renderDeferredTextInput(
-          "每条对话上限",
-          s.thread_budget_usd != null ? String(s.thread_budget_usd) : "",
-          "不限（美元）",
-          "settings:thread-budget",
-          async (raw) => {
-            const val = raw.trim() === "" ? null : raw.trim();
-            return this.controller.saveSetting("thread_budget_usd", { thread_budget_usd: val });
-          },
-          state.fieldErrors["thread_budget_usd"],
+        settingGroup(
+          "数据",
+          el(
+            "div",
+            { className: "data-row" },
+            this.renderDeferredTextInput(
+              "保留天数",
+              String(s.retention_days ?? 30),
+              "30",
+              "settings:retention-days",
+              async (raw) => {
+                const parsed = Number(raw.trim());
+                const val = Number.isInteger(parsed) ? parsed : -1;
+                return this.controller.saveSetting("retention_days", { retention_days: val });
+              },
+              state.fieldErrors["retention_days"],
+            ),
+            clearAllBtn,
+          ),
+          fieldError(state.fieldErrors["clear_all"]),
         ),
-        el("p", {
-          className: "muted-text",
-          text: "达到上限后，自动检查和手动评审都会停下，调高上限后继续。本机仍会记录进展。",
-        }),
-        priceDetails,
-      ),
-
-      el(
-        "section",
-        { className: "settings-group" },
-        el("h2", { className: "section-heading", text: "不监督的项目" }),
-        this.renderExcludedDirsEditor(
-          excludedDirs,
-          "settings",
-          async (nextDirs) => {
-            await this.controller.saveSetting("excluded_dirs", { excluded_dirs: nextDirs });
-          },
-          async (dir, triggerBtn) => {
-            const res = await showConfirmModal({
-              message: "之后这个目录下的对话会被监督。之前的内容默认不会补发。",
-              checkboxLabel: "同时检查之前的对话",
-              checkboxDefault: false,
-              confirmLabel: "移除",
-              cancelLabel: "取消",
-              triggerEl: triggerBtn,
-              returnFocusKey: triggerBtn.getAttribute("data-focus-key"),
-              fallbackFocusKey: "dir:add-btn:settings",
-            });
-            if (!res.confirmed) return;
-            await this.controller.saveSetting("excluded_dirs", {
-              excluded_dirs: excludedDirs.filter((d) => d !== dir),
-              backfill_excluded: res.checked,
-            });
-          },
-        ),
-        state.fieldErrors["excluded_dirs"]
-          ? el("div", { className: "field-error", text: state.fieldErrors["excluded_dirs"] })
-          : null,
-      ),
-
-      el(
-        "section",
-        { className: "settings-group" },
-        el("h2", { className: "section-heading", text: "数据" }),
-        this.renderDeferredTextInput(
-          "保留天数",
-          String(s.retention_days ?? 30),
-          "30",
-          "settings:retention-days",
-          async (raw) => {
-            const parsed = Number(raw.trim());
-            const val = Number.isInteger(parsed) ? parsed : -1;
-            return this.controller.saveSetting("retention_days", { retention_days: val });
-          },
-          state.fieldErrors["retention_days"],
-        ),
-        el("div", { className: "action-row" }, clearAllBtn),
-        state.fieldErrors["clear_all"] ? el("div", { className: "field-error", text: state.fieldErrors["clear_all"] }) : null,
-      ),
-
-      el(
-        "section",
-        { className: "settings-group" },
-        el("h2", { className: "section-heading", text: "后台运行" }),
-        this.renderToggleRow(
-          "随 Windows 登录启动",
-          "",
-          Boolean(s.autostart),
-          "settings:autostart",
-          async (checked, input) => {
-            const ok = await this.controller.saveSetting("autostart", { autostart: checked });
-            if (!ok) input.checked = Boolean(s.autostart);
-          },
-          state.fieldErrors["autostart"],
+        settingGroup(
+          "后台运行",
+          this.renderToggleRow(
+            "随 Windows 登录启动",
+            "",
+            Boolean(s.autostart),
+            "settings:autostart",
+            async (checked, input) => {
+              const ok = await this.controller.saveSetting("autostart", { autostart: checked });
+              if (!ok) input.checked = Boolean(s.autostart);
+            },
+            state.fieldErrors["autostart"],
+          ),
         ),
       ),
+    );
+  }
+
+  private renderIntensity(
+    mode: "setup" | "settings",
+    current: string | undefined,
+    onPick: (value: string, input: HTMLInputElement) => void | Promise<void>,
+  ): HTMLElement {
+    return el(
+      "div",
+      { className: "intensity", role: "radiogroup", ariaLabel: "监督强度" },
+      ...INTENSITY_OPTIONS.map((opt) => {
+        const input = el("input", {
+          type: "radio",
+          name: `${mode}-intensity`,
+          value: opt.value,
+          checked: current === opt.value,
+          focusKey: `${mode}:intensity:${opt.value}`,
+          onChange: () => void onPick(opt.value, input),
+        });
+        return el(
+          "label",
+          { className: "intensity-option" },
+          input,
+          el("span", { className: "intensity-name", text: opt.label }),
+          el("span", { className: "muted-text", text: opt.description }),
+        );
+      }),
     );
   }
 
@@ -1047,25 +1090,22 @@ export class HomeView {
   ): HTMLElement {
     const input = el("input", {
       type: "checkbox",
+      role: "switch",
       checked,
       focusKey,
       onChange: () => void onToggle(input.checked, input),
     });
     return el(
       "div",
-      { className: "toggle-block" },
+      null,
       el(
         "label",
-        { className: "checkbox-row" },
+        { className: "switch" },
         input,
-        el(
-          "div",
-          { className: "toggle-copy" },
-          el("div", { className: "toggle-title", text: label }),
-          description ? el("div", { className: "muted-text", text: description }) : null,
-        ),
+        el("span", { className: "switch-name", text: label }),
+        description ? el("span", { className: "muted-text", text: description }) : null,
       ),
-      error ? el("div", { className: "field-error", text: error }) : null,
+      fieldError(error),
     );
   }
 
@@ -1080,7 +1120,7 @@ export class HomeView {
     const currentValue = this.inputDrafts.has(focusKey) ? this.inputDrafts.get(focusKey)! : serverValue;
     const input = el("input", {
       type: "text",
-      className: "text-input narrow-input",
+      className: "text-input",
       value: currentValue,
       placeholder,
       focusKey,
@@ -1122,9 +1162,9 @@ export class HomeView {
 
     return el(
       "div",
-      { className: "field-block" },
-      el("label", { className: "inline-field" }, el("span", { className: "field-label", text: label }), input),
-      error ? el("div", { className: "field-error", text: error }) : null,
+      { className: "setting-field" },
+      el("label", { className: "field" }, el("span", { className: "field-label", text: label }), input),
+      fieldError(error),
     );
   }
 
@@ -1140,7 +1180,7 @@ export class HomeView {
       dirs.forEach((dir, idx) => {
         const removeBtn = el("button", {
           type: "button",
-          className: "link-btn",
+          className: "text-btn",
           text: "移除",
           focusKey: `dir:remove:${mode}:${idx}`,
           onClick: () => void onRemove(dir, removeBtn),
@@ -1191,7 +1231,7 @@ export class HomeView {
           input,
           el("button", {
             type: "button",
-            className: "btn btn-primary",
+            className: "btn btn-tint",
             text: "添加",
             focusKey: `dir:confirm:${mode}`,
             onClick: submitDir,
@@ -1214,7 +1254,7 @@ export class HomeView {
       box.appendChild(
         el(
           "div",
-          { className: "action-row" },
+          null,
           el("button", {
             type: "button",
             className: "btn",
@@ -1240,22 +1280,31 @@ export class HomeView {
     const ctx = this.bridge.getContext();
     const vm = buildRecentThreadsVM(state.threads, state.nowMs, ctx.locale, ctx.timeZone);
     if (vm.emptyText) {
-      return el("p", { className: "muted-text", text: vm.emptyText });
+      return el("p", { className: "home-empty", text: vm.emptyText });
     }
-    const list = el("div", { className: "thread-list" });
+    const list = el("ul", { className: "thread-list" });
     for (const item of vm.items) {
       list.appendChild(
         el(
-          "div",
+          "li",
           { className: "thread-row" },
-          el("div", { className: "thread-title", text: item.title }),
+          verdictMark(item.verdict),
           el(
             "div",
-            { className: "thread-meta muted-text" },
-            el("span", { text: item.verdictLabel }),
-            item.paused ? el("span", { className: "tag", text: "已暂停" }) : null,
-            item.timeText ? el("span", { text: ` · ${item.timeText}` }) : null,
-            el("span", { text: ` · ${item.costText}` }),
+            null,
+            el("div", { className: "thread-title", text: item.title }),
+            el(
+              "div",
+              { className: "muted-text" },
+              item.verdictLabel,
+              item.paused ? el("span", { className: "tag", text: "已暂停" }) : null,
+            ),
+          ),
+          el(
+            "div",
+            { className: "thread-when muted-text" },
+            item.timeText ? el("div", { text: item.timeText }) : null,
+            el("div", { text: item.costText }),
           ),
         ),
       );
@@ -1269,23 +1318,39 @@ export class HomeView {
     const ctx = this.bridge.getContext();
     const vm = buildDiagnosticsVM(state.diagnosticsResult, state.diagnosticsLoading, ctx.locale, ctx.timeZone);
 
-    const rowsEl = el("div", { className: "diag-list" });
+    const rowsEl = el("ul", { className: "diag-list" });
     for (const row of vm.rows) {
-      const levelLabel = row.level === "ok" ? "正常" : row.level === "error" ? "有问题" : "未知";
+      const levelLabel = { ok: "正常", todo: "要你处理", error: "有问题", unknown: "未知" }[row.level];
       rowsEl.appendChild(
         el(
-          "div",
-          { className: "diag-row" },
+          "li",
+          { className: row.level === "error" || row.level === "todo" ? `diag-row is-${row.level}` : "diag-row" },
           diagDot(row.level, levelLabel),
-          el("span", { className: "diag-label", text: row.label }),
-          el("span", { className: row.level === "error" ? "diag-value is-error" : "diag-value", text: row.text }),
+          el("span", { className: "diag-name", text: row.label }),
+          // One line for each reviewer's connection.
+          el(
+            "div",
+            { className: "diag-text" },
+            ...row.text.split("；").map((part) => el("div", { text: part })),
+            row.hint ? el("p", { className: "diag-hint", text: row.hint }) : null,
+            row.inSettings
+              ? el("button", {
+                  type: "button",
+                  className: "text-btn",
+                  text: "去设置",
+                  focusKey: `diag:settings:${row.label}`,
+                  onClick: () => this.controller.setTab(state.setupComplete ? "settings" : "setup"),
+                })
+              : null,
+          ),
+          vm.loading ? null : el("span", { className: "diag-level", text: levelLabel, ariaHidden: "true" }),
         ),
       );
     }
 
     const recheckBtn = el("button", {
       type: "button",
-      className: "btn",
+      className: "btn btn-tint",
       text: "重新检查",
       focusKey: "diag:recheck",
       disabled: vm.loading,
@@ -1323,15 +1388,15 @@ export class HomeView {
 
     return el(
       "div",
-      { className: "diag-stack" },
+      null,
       rowsEl,
-      el("p", { className: "muted-text diag-last-event", text: vm.lastEventLine }),
-      el("div", { className: "action-row" }, copyBtn, recheckBtn),
+      el("p", { className: "diag-last muted-text", text: vm.lastEventLine }),
+      el("div", { className: "action-row" }, recheckBtn, copyBtn),
       this.manualCopyText
         ? el(
             "div",
-            { className: "field-block" },
-            el("div", { className: "muted-text", text: "请手动复制" }),
+            { className: "diag-manual" },
+            el("div", { className: "field-label", text: "请手动复制" }),
             el("textarea", {
               className: "textarea-input mono-text",
               rows: 8,

@@ -1,58 +1,52 @@
+/*
+ * One ink, one meaning, as on a sea chart:
+ *   course  the way to the goal, and everything that can be pressed
+ *   mark    off the course (the further, the deeper), or something that went wrong
+ *   sand    the user has to settle something
+ *   seat-1, seat-2  whose words these are
+ * Text and page come from the host; the tints are mixed into the host's own page color.
+ */
 :root,
 :root[data-theme="light"] {
-  --ui-bg-primary: var(--color-background-primary, #ffffff);
-  --ui-bg-secondary: var(--color-background-secondary, #f7f7f8);
-  --ui-bg-tertiary: var(--color-background-tertiary, #ededf0);
+  --ui-page: var(--color-background-primary, #ffffff);
+  --ui-ink: var(--color-text-primary, #17212b);
+  --ui-ink-2: var(--color-text-secondary, #52606c);
+  --ui-rule: color-mix(in srgb, var(--ui-ink) 16%, var(--ui-page));
+  --ui-rule-strong: color-mix(in srgb, var(--ui-ink) 52%, var(--ui-page));
 
-  --ui-text-primary: var(--color-text-primary, #171717);
-  --ui-text-secondary: var(--color-text-secondary, #59595e);
-  --ui-text-tertiary: var(--color-text-tertiary, #6e6e73);
+  --ui-course: #0b5a8a;
+  --ui-course-hover: #084a73;
+  --ui-on-course: #ffffff;
+  --ui-course-wash: color-mix(in srgb, #0b5a8a 11%, var(--ui-page));
+  --ui-ledger: color-mix(in srgb, #0b5a8a 6%, var(--ui-page));
 
-  --ui-border-primary: var(--color-border-primary, #d8d8df);
-  --ui-border-secondary: var(--color-border-secondary, #e8e8ee);
-  --ui-ring: var(--color-ring-primary, #2563eb);
+  --ui-sand-wash: color-mix(in srgb, #f3cf3d 22%, var(--ui-page));
+  --ui-sand-rule: color-mix(in srgb, #a8811a 34%, var(--ui-page));
 
-  --ui-btn-primary-bg: #1f2328;
-  --ui-btn-primary-fg: #ffffff;
-  --ui-btn-primary-hover: #323840;
+  --ui-mark: #a6175c;
+  --ui-mark-wash: color-mix(in srgb, #a6175c 9%, var(--ui-page));
+  --ui-off-1: color-mix(in srgb, #a6175c 7%, var(--ui-page));
+  --ui-off-2: color-mix(in srgb, #a6175c 17%, var(--ui-page));
 
-  /* Semantic colors tuned for >= 4.5:1 contrast against light surfaces. */
-  --ui-ok-fg: #156d3d;
-  --ui-warn-fg: #92400e;
-  --ui-warn-bg: #fef8e7;
-  --ui-warn-border: #e6c670;
-  --ui-danger-fg: #b91c1c;
-  --ui-danger-bg: #fef2f2;
-  --ui-danger-border: #efb4b4;
-  --ui-muted-dot: #7c7c85;
+  --ui-seat-1: #1e6b52;
+  --ui-seat-2: #83500f;
+  --ui-on-seat: #ffffff;
 
-  --ui-font-sans: var(--font-sans, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif);
+  --ui-shadow: 0 8px 28px rgba(18, 32, 44, 0.18), 0 1px 3px rgba(18, 32, 44, 0.12);
+  --ui-scrim: rgba(18, 28, 38, 0.42);
+  --ui-ring: var(--color-ring-primary, #0b5a8a);
+
+  /* The host's typeface at sizes of our own: its small sizes are too small for sentences in Chinese. */
+  --ui-font: var(--font-sans, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif);
   --ui-font-mono: var(--font-mono, ui-monospace, "Cascadia Mono", Consolas, monospace);
+  --ui-strong: 600;
 
-  --ui-weight-normal: var(--font-weight-normal, 400);
-  --ui-weight-medium: var(--font-weight-medium, 500);
-  --ui-weight-semibold: var(--font-weight-semibold, 600);
-  --ui-weight-bold: var(--font-weight-bold, 700);
+  /* Marks and tags; what can be pressed, and strips; boxes with something in them, and what floats. */
+  --ui-radius-s: 4px;
+  --ui-radius: 6px;
+  --ui-radius-l: 10px;
 
-  --ui-text-xs: var(--font-text-xs-size, 12px);
-  --ui-text-xs-lh: var(--font-text-xs-line-height, 1.45);
-  --ui-text-sm: var(--font-text-sm-size, 13px);
-  --ui-text-sm-lh: var(--font-text-sm-line-height, 1.5);
-  --ui-text-md: var(--font-text-md-size, 14px);
-  --ui-text-md-lh: var(--font-text-md-line-height, 1.5);
-  --ui-text-lg: var(--font-text-lg-size, 16px);
-  --ui-text-lg-lh: var(--font-text-lg-line-height, 1.4);
-
-  --ui-radius-xs: var(--border-radius-xs, 4px);
-  --ui-radius-sm: var(--border-radius-sm, 6px);
-  --ui-radius-md: var(--border-radius-md, 8px);
-  --ui-radius-lg: var(--border-radius-lg, 10px);
-  --ui-radius-full: var(--border-radius-full, 9999px);
-
-  --ui-border-w: var(--border-width-regular, 1px);
-  --ui-shadow-sm: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.06));
-  --ui-shadow-md: var(--shadow-md, 0 4px 14px rgba(0, 0, 0, 0.12));
-
+  --pad: 20px;
   --safe-top: 0px;
   --safe-right: 0px;
   --safe-bottom: 0px;
@@ -60,32 +54,56 @@
 }
 
 :root[data-theme="dark"] {
-  --ui-bg-primary: var(--color-background-primary, #1c1d20);
-  --ui-bg-secondary: var(--color-background-secondary, #25272b);
-  --ui-bg-tertiary: var(--color-background-tertiary, #2f3238);
+  --ui-page: var(--color-background-primary, #1c1d20);
+  --ui-ink: var(--color-text-primary, #e8ecef);
+  --ui-ink-2: var(--color-text-secondary, #a4afb9);
+  --ui-rule: color-mix(in srgb, var(--ui-ink) 17%, var(--ui-page));
+  --ui-rule-strong: color-mix(in srgb, var(--ui-ink) 48%, var(--ui-page));
 
-  --ui-text-primary: var(--color-text-primary, #eceef2);
-  --ui-text-secondary: var(--color-text-secondary, #a8adb8);
-  --ui-text-tertiary: var(--color-text-tertiary, #8b919d);
+  --ui-course: #82c2ea;
+  --ui-course-hover: #a5d5f2;
+  --ui-on-course: #0c2536;
+  --ui-course-wash: color-mix(in srgb, #82c2ea 16%, var(--ui-page));
+  --ui-ledger: color-mix(in srgb, #82c2ea 6%, var(--ui-page));
 
-  --ui-border-primary: var(--color-border-primary, #3c4048);
-  --ui-border-secondary: var(--color-border-secondary, #2e3138);
-  --ui-ring: var(--color-ring-primary, #60a5fa);
+  --ui-sand-wash: color-mix(in srgb, #e5bf4a 10%, var(--ui-page));
+  --ui-sand-rule: color-mix(in srgb, #e5bf4a 26%, var(--ui-page));
 
-  --ui-btn-primary-bg: #eceef2;
-  --ui-btn-primary-fg: #17181b;
-  --ui-btn-primary-hover: #d8dce3;
+  --ui-mark: #f28fbc;
+  --ui-mark-wash: color-mix(in srgb, #f28fbc 14%, var(--ui-page));
+  --ui-off-1: color-mix(in srgb, #f28fbc 10%, var(--ui-page));
+  --ui-off-2: color-mix(in srgb, #f28fbc 24%, var(--ui-page));
 
-  /* Semantic colors tuned for >= 4.5:1 contrast against dark surfaces. */
-  --ui-ok-fg: #4ade80;
-  --ui-warn-fg: #fbbf24;
-  --ui-warn-bg: #332812;
-  --ui-warn-border: #6e531d;
-  --ui-danger-fg: #f87171;
-  --ui-danger-bg: #381d20;
-  --ui-danger-border: #733339;
-  --ui-muted-dot: #8b919d;
+  --ui-seat-1: #7fc8a7;
+  --ui-seat-2: #dfb06c;
+  --ui-on-seat: #15181b;
 
-  --ui-shadow-sm: var(--shadow-sm, 0 1px 2px rgba(0, 0, 0, 0.35));
-  --ui-shadow-md: var(--shadow-md, 0 6px 20px rgba(0, 0, 0, 0.5));
+  --ui-shadow: 0 10px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px color-mix(in srgb, var(--ui-ink) 14%, transparent);
+  --ui-scrim: rgba(0, 0, 0, 0.58);
+  --ui-ring: var(--color-ring-primary, #82c2ea);
+}
+
+@media (max-width: 399px) {
+  :root,
+  :root[data-theme] {
+    --pad: 16px;
+  }
+}
+
+/* The system takes the colors over. Drawings and marks are not recolored by it, so they ask for its own. */
+@media (forced-colors: active) {
+  :root,
+  :root[data-theme] {
+    --ui-page: Canvas;
+    --ui-ink: CanvasText;
+    --ui-ink-2: CanvasText;
+    --ui-course: CanvasText;
+    --ui-course-hover: CanvasText;
+    --ui-on-course: Canvas;
+    --ui-mark: CanvasText;
+    --ui-seat-1: CanvasText;
+    --ui-seat-2: CanvasText;
+    --ui-on-seat: Canvas;
+    --ui-ring: Highlight;
+  }
 }
