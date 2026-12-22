@@ -466,6 +466,8 @@ describe("What the panel says about where a verdict comes from", () => {
     assert.equal(formatReviewRow({ ...round, turn: 6 } as never, 0).title, "第 6 轮 自动转达");
     assert.equal(formatReviewRow({ ...round, turn: 0 } as never, 0).title, "自动转达");
     assert.equal(formatReviewRow(round as never, 0).title, "自动转达");
+    assert.equal(formatReviewRow(round as never, 0).superseded, false);
+    assert.equal(formatReviewRow({ ...round, superseded: true } as never, 0).superseded, true);
   });
 });
 

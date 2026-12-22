@@ -902,6 +902,11 @@
   color: var(--ui-course);
 }
 
+.row-title > .tag {
+  align-self: center;
+  margin-left: 0;
+}
+
 .row-time {
   order: -1;
   min-width: 40px;

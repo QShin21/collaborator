@@ -2348,7 +2348,7 @@ export class PanelRenderer {
         el("span", { className: "row-title", text: "记录详情" }),
       ),
     );
-    wrap.appendChild(this.buildDetailPane(roundId));
+    wrap.appendChild(this.buildDetailPane(roundId, false));
     return wrap;
   }
 
@@ -2383,6 +2383,7 @@ export class PanelRenderer {
           { className: "row-title" },
           row.title,
           row.timeText ? el("span", { className: "row-time", text: row.timeText }) : null,
+          row.superseded ? el("span", { className: "tag", text: "消息已改写" }) : null,
         ),
         // What is shown below once it has loaded says this in full.
         isOpen && this.reviewStore.getDetail(row.id)
@@ -2392,18 +2393,19 @@ export class PanelRenderer {
     );
 
     if (isOpen) {
-      wrap.appendChild(this.buildDetailPane(row.id));
+      wrap.appendChild(this.buildDetailPane(row.id, row.superseded));
     }
     return wrap;
   }
 
-  private buildDetailPane(roundId: number): HTMLElement {
+  private buildDetailPane(roundId: number, superseded: boolean): HTMLElement {
     const resynthGroup = `resynth:${roundId}`;
     return renderReviewDetailPane({
       roundId,
       loading: this.reviewStore.isLoading(roundId),
       error: this.reviewStore.getError(roundId),
       data: this.reviewStore.getDetail(roundId),
+      superseded,
       openSubdetails: this.reviewStore.getOpenSubdetails(),
       resynthError: this.actionErrors.get(resynthGroup) ?? null,
       resynthLocked: this.busy.isLocked(resynthGroup),

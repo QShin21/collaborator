@@ -264,6 +264,7 @@ export interface ReviewRowVM {
   title: string;
   status: string;
   summaryText: string;
+  superseded: boolean;
 }
 
 export interface ReviewsSectionVM {
@@ -1233,6 +1234,7 @@ export function formatReviewRow(
     title: turn ? `第 ${turn} 轮 ${label}` : label,
     status,
     summaryText,
+    superseded: bool(r.superseded, false),
   };
 }
 

@@ -14,6 +14,8 @@ export interface ReviewDetailPaneOptions {
   loading: boolean;
   error: string | null;
   data: ReviewDetailData | undefined;
+  /** Its message has been edited since. Known from the list: the loaded detail may be older. */
+  superseded: boolean;
   openSubdetails: Set<string>;
   resynthError: string | null;
   resynthLocked: boolean;
@@ -213,6 +215,8 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
   if (!data) return pane(muted("暂无详情。"));
 
   const d = buildReviewDetailViewModel(data);
+  const outdated = opts.superseded || data.round?.superseded === true;
+  const outdatedNote = outdated ? muted("你后来改写或撤回了这条消息，这条记录只供查阅。") : null;
   switch (d.kind) {
     case "running":
       return pane(muted(d.text));
@@ -225,12 +229,14 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
     case "relay":
     case "gate":
       return pane(
+        outdatedNote,
         d.summary ? el("p", { text: d.summary }) : null,
         block(d.heading, el("pre", { className: "preview-box", text: d.text })),
         calls(d.calls),
       );
     case "proposal":
       return pane(
+        outdatedNote,
         d.summary ? el("p", { text: d.summary }) : null,
         ...d.failed.map((line) => seatText(line)),
         proposals(roundId, d.proposals, openSubdetails),
@@ -238,6 +244,7 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
       );
     case "compare":
       return pane(
+        outdatedNote,
         d.summary ? el("p", { text: d.summary }) : null,
         ...d.points.map(comparePoint),
         proposals(roundId, d.proposals, openSubdetails),
@@ -253,14 +260,15 @@ export function renderReviewDetailPane(opts: ReviewDetailPaneOptions): HTMLEleme
       });
       applyButtonLockState(resynthBtn, opts.resynthLocked, opts.resynthBusy);
       return pane(
+        outdatedNote,
         d.partialNotice ? el("div", { className: "notice", text: d.partialNotice }) : null,
         d.sideBySideNotice
           ? el(
               "div",
               { className: "notice notice-warn" },
               el("div", { text: d.sideBySideNotice }),
-              el("div", { className: "action-row" }, resynthBtn),
-              fieldError(opts.resynthError),
+              outdated ? null : el("div", { className: "action-row" }, resynthBtn),
+              outdated ? null : fieldError(opts.resynthError),
             )
           : null,
         ...(d.sideBySide ? [] : reviewBody(d)),

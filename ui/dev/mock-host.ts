@@ -183,7 +183,9 @@ function bootPreview(): void {
     const snap = activeSnapshot;
     const roundRow = snap?.reviews?.items?.find((r) => r.id === roundId);
     let key = "review-detail.review";
-    if (roundRow?.status === "synthesis_failed") {
+    if (roundRow?.kind === "review" && roundRow.superseded) {
+      key = "review-detail.edited";
+    } else if (roundRow?.status === "synthesis_failed") {
       key = "review-detail.side-by-side";
     } else if (roundRow?.kind === "compare" || snap?.plans?.compare_round === roundId) {
       key = "review-detail.compare";

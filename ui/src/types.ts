@@ -258,6 +258,8 @@ export interface RoundSummary {
   question?: string;
   created_ms?: number;
   finished_ms?: number | null;
+  /** The message it is about has been edited or withdrawn since. */
+  superseded?: boolean;
 }
 
 export interface ReviewsData {
