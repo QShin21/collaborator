@@ -32,6 +32,14 @@
     },
     "stale_note": "以下是第 1 轮的评审结果，第 2 轮正在检查"
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "on_track",
+      "reason": "游标表建好了，在按目标推进",
+      "reviewed": false
+    }
+  ],
   "decisions": [],
   "goal": {
     "text": "给订单导入加断点续传，重复导入不能产生重复行",

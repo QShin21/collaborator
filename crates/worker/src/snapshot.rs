@@ -11,15 +11,19 @@ use crate::panel::{RECORD_KINDS, round_line};
 use crate::sync::{Scope, name_of, stored_scope};
 use collab_core::review::{NextStep, Seat};
 use collab_core::settings::Settings;
-use collab_core::state::{Progress, TaskState};
+use collab_core::state::{Progress, TaskState, Verdict};
+use collab_core::text::{one_line, truncate_chars};
 use collab_core::util::now_ms;
-use collab_storage::{AdviceRow, Result, ThreadRow, TurnRow, s};
+use collab_storage::{AdviceRow, Result, RoundRow, ThreadRow, TurnRow, s};
 use collab_supervision::check::Checked;
 use collab_supervision::deliver;
 use collab_supervision::model::reason_for;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const RECORDS_SHOWN: u32 = 20;
+const TRAIL_SHOWN: usize = 16;
 const DECIDED_SHOWN: usize = 5;
 
 fn scope_note(scope: Scope, thread: &ThreadRow) -> &'static str {
@@ -109,6 +113,62 @@ fn top(scope: Scope, thread: &ThreadRow, turns: &[TurnRow], standing: Option<&St
     }
 }
 
+fn trail_point(row: &TurnRow, review: Option<(Verdict, &str)>, standing: Option<&Standing>) -> Option<Value> {
+    let turn = row.number;
+    let checked;
+    let (verdict, reason, reviewed) = match (review, row.check_status.as_str()) {
+        (Some((verdict, reason)), _) => (Some(verdict), reason, true),
+        (None, s::CHECK_FAILED) => (None, "", false),
+        (None, s::CHECK_DONE) => {
+            // Checked defaults a missing verdict to OnTrack. Old records must not invent a point.
+            let merged = row.merged.as_ref()?;
+            merged.get("verdict")?.as_str()?;
+            checked = Checked::deserialize(merged).ok()?;
+            if checked.turn != turn || !checked.answered() {
+                return None;
+            }
+            (Some(checked.verdict), checked.reason(), false)
+        }
+        _ => return None,
+    };
+    // A check against a newer goal can overrule a review. When the verdicts agree,
+    // keep the review's explanation even if its advice has already been retired.
+    let (verdict, reason, reviewed) = match standing {
+        Some(st) if st.turn == turn && (Some(st.verdict) != verdict || (!reviewed && st.round_id.is_some())) => {
+            (Some(st.verdict), st.reason.as_str(), st.round_id.is_some())
+        }
+        _ => (verdict, reason, reviewed),
+    };
+    Some(json!({ "turn": turn, "verdict": verdict, "reason": truncate_chars(&one_line(reason), 80), "reviewed": reviewed }))
+}
+
+fn trail(turns: &[TurnRow], rounds: &[RoundRow], standing: Option<&Standing>) -> Vec<Value> {
+    // Rounds arrive newest first. Even a failed synthesis has a fallback verdict in merged,
+    // whereas a partial review can be a published conclusion from a single reviewer.
+    let mut reviews = BTreeMap::new();
+    for round in rounds {
+        if round.kind != s::ROUND_KIND_REVIEW || !matches!(round.status.as_str(), s::ROUND_DONE | s::ROUND_PARTIAL) {
+            continue;
+        }
+        let merged = &round.detail["review"]["merged"];
+        if let Ok(verdict) = Verdict::deserialize(&merged["verdict"]) {
+            reviews.entry(round.turn_number).or_insert((verdict, merged["conclusion"].as_str().unwrap_or_default()));
+        }
+    }
+
+    // An edit replaces the old row even when the new one has no result. Count only the
+    // turns that make it onto the trail, so a run of skipped turns cannot push them out.
+    let mut points: Vec<_> = turns
+        .chunk_by(|a, b| a.number == b.number)
+        .rev()
+        .filter_map(|edits| edits.last())
+        .filter_map(|row| trail_point(row, reviews.get(&row.number).copied(), standing))
+        .take(TRAIL_SHOWN)
+        .collect();
+    points.reverse();
+    points
+}
+
 fn decisions(app: &App, thread: &ThreadRow) -> Result<Vec<Value>> {
     let version = thread.state.goal_version();
     let live = app.store.live_decisions(&thread.thread_id)?;
@@ -182,8 +242,8 @@ fn activity(thread: &ThreadRow) -> Value {
 }
 
 /// The reviewers' own lines about the last turn that was checked.
-fn direction(app: &App, thread: &ThreadRow, names: &[(Seat, String)], check: Option<&(Checked, u32)>) -> Result<Value> {
-    let Some((checked, goal_version)) = check else { return Ok(Value::Null) };
+fn direction(thread: &ThreadRow, names: &[(Seat, String)], check: Option<&(Checked, u32)>, rounds: &[RoundRow]) -> Value {
+    let Some((checked, goal_version)) = check else { return Value::Null };
     let notes: Vec<Value> = checked
         .notes
         .iter()
@@ -195,13 +255,12 @@ fn direction(app: &App, thread: &ThreadRow, names: &[(Seat, String)], check: Opt
         ([only], [down, ..]) => Some(format!("本轮仅有 {} 的检查结果，{} {}。", name_of(names, only.seat), name_of(names, down.seat), reason_for(&down.code))),
         _ => None,
     };
-    let review = app
-        .store
-        .rounds(&thread.thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], None, 6)?
-        .into_iter()
+    let review = rounds
+        .iter()
+        .take(6)
         .find(|round| round.turn_number == checked.turn)
         .map(|round| json!({ "round_id": round.id, "status": round.status, "kind": round.kind }));
-    Ok(json!({
+    json!({
         "turn": checked.turn,
         "notes": notes,
         "failed": failed,
@@ -212,7 +271,7 @@ fn direction(app: &App, thread: &ThreadRow, names: &[(Seat, String)], check: Opt
         "review": review,
         "partial_note": partial_note,
         "stale": *goal_version < thread.state.goal_version(),
-    }))
+    })
 }
 
 fn source_label(names: &[(Seat, String)], seats: &[Seat]) -> String {
@@ -364,12 +423,14 @@ pub fn build(app: &App, thread_id: &str) -> Result<Value> {
             "supervisors": supervisors(&names),
             "banners": banners(app, &settings, thread_id),
             "top": { "verdict": null, "label": "还没有判断", "status": { "code": "no_content", "text": "" } },
+            "trail": [],
             "events": events,
             "paused": false,
         }));
     };
     let scope = stored_scope(&settings, &thread);
     let turns = app.store.turns(thread_id)?;
+    let rounds = app.store.rounds(thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], None, RECORDS_SHOWN)?;
     let rows = app.store.live_advice(thread_id)?;
     let check = giveback::last_check(app, thread_id);
     let standing = giveback::standing(app, thread_id, &rows);
@@ -384,12 +445,13 @@ pub fn build(app: &App, thread_id: &str) -> Result<Value> {
         "supervisors": supervisors(&names),
         "banners": banners(app, &settings, thread_id),
         "top": top(scope, &thread, &turns, standing.as_ref()),
+        "trail": trail(&turns, &rounds, standing.as_ref()),
         "decisions": decisions(app, &thread)?,
         "goal": goal(&thread),
         "goal_version": thread.state.goal_version(),
         "progress": progress(&thread.state),
         "activity": activity(&thread),
-        "direction": direction(app, &thread, &names, check.as_ref())?,
+        "direction": direction(&thread, &names, check.as_ref(), &rounds),
         "advice": advice(app, &thread, &names, &rows)?,
         "plans": plans(app, &thread)?,
         "reviews": {

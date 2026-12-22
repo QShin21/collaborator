@@ -33,6 +33,14 @@
     },
     "stale_note": null
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "maybe_off",
+      "reason": "说做完了，但测试是失败的",
+      "reviewed": false
+    }
+  ],
   "decisions": [],
   "goal": {
     "text": "给订单导入加断点续传，重复导入不能产生重复行",

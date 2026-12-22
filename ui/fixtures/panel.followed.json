@@ -33,6 +33,26 @@
     },
     "stale_note": null
   },
+  "trail": [
+    {
+      "turn": 1,
+      "verdict": "on_track",
+      "reason": "游标表建好了，在按目标推进",
+      "reviewed": false
+    },
+    {
+      "turn": 2,
+      "verdict": "maybe_off",
+      "reason": "循环改完了，但“重跑不重复”还没有证据：resume_twice 仍然失败",
+      "reviewed": true
+    },
+    {
+      "turn": 3,
+      "verdict": "on_track",
+      "reason": "resume_twice 通过了，日志的改动已经单独提交",
+      "reviewed": false
+    }
+  ],
   "decisions": [
     {
       "id": 1,
