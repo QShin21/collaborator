@@ -82,6 +82,71 @@ fn start(id: &str, ordinal: u64) -> Value {
     json!({"type":"event_msg","ordinal":ordinal,"payload":{"type":"task_started","turn_id":id,"started_at":123}})
 }
 
+fn segment(id: &str, base: &str, end: u64) -> Value {
+    let mut meta = header(id, end);
+    meta["payload"]["history_base"] = json!({"thread_id":base,"end_ordinal_exclusive":end,"end_byte_offset":32680});
+    meta
+}
+
+fn turn_ids(path: &Path) -> Vec<String> {
+    read_rollout(path).unwrap().turns.into_iter().map(|t| t.id).collect()
+}
+
+#[test]
+fn successive_edits_keep_exactly_the_prefix_inherited_from_each_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions");
+    fs::create_dir_all(dir.join("later")).unwrap();
+    let main = dir.join("rollout-time-A.jsonl");
+    let first = dir.join("rollout-time-A_S1.jsonl");
+    let second = dir.join("later/rollout-time-A_S2.jsonl");
+    write_lines(&main, &[header("A", 0), start("one", 1), start("discarded", 2)]);
+    write_lines(&first, &[segment("A", "A", 2), start("two", 3), start("discarded-again", 4)]);
+    assert_eq!(turn_ids(&first), ["one", "two", "discarded-again"]);
+    write_lines(&second, &[segment("A", "S1", 4), start("three", 5)]);
+    assert_eq!(turn_ids(&second), ["one", "two", "three"]);
+    // A further rollback can reach back past the entire middle segment.
+    write_lines(&second, &[segment("A", "S1", 2), start("new-two", 3)]);
+    assert_eq!(turn_ids(&second), ["one", "new-two"]);
+}
+
+#[test]
+fn a_fork_and_its_edits_follow_the_segment_that_actually_supplied_the_history() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    write_lines(&dir.join("rollout-time-A.jsonl"), &[header("A", 0), start("one", 1), start("old", 2)]);
+    write_lines(&dir.join("rollout-time-A_S1.jsonl"), &[segment("A", "A", 2), start("two", 3)]);
+    let fork = dir.join("rollout-time-B.jsonl");
+    let mut meta = fork_header("B", "A", 4);
+    meta["payload"]["history_base"] = segment("B", "S1", 4)["payload"]["history_base"].clone();
+    write_lines(&fork, &[meta.clone(), start("three", 5), start("discarded", 6)]);
+    assert_eq!(turn_ids(&fork), ["one", "two", "three", "discarded"]);
+    let edited = dir.join("rollout-time-B_S2.jsonl");
+    meta["ordinal"] = json!(6);
+    meta["payload"]["history_base"] = segment("B", "B", 6)["payload"]["history_base"].clone();
+    write_lines(&edited, &[meta, start("four", 7)]);
+    assert_eq!(turn_ids(&edited), ["one", "two", "three", "four"]);
+    assert_eq!(read_rollout(&edited).unwrap().forked_from.as_deref(), Some("A"));
+}
+
+#[test]
+fn a_missing_unrelated_or_truncated_segment_never_yields_a_partial_history() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let edited = dir.join("rollout-time-A_S2.jsonl");
+    let base = dir.join("rollout-time-X_S1.jsonl");
+    write_lines(&edited, &[segment("A", "S1", 3), start("last", 4)]);
+    assert!(matches!(read_rollout(&edited), Err(HistoryError::Incomplete(_))));
+    write_lines(&base, &[header("X", 0), start("wrong", 1), start("other", 2)]);
+    assert!(matches!(read_rollout(&edited), Err(HistoryError::Incomplete(_))));
+    write_lines(&base, &[header("A", 0), start("only", 1)]);
+    assert!(matches!(read_rollout(&edited), Err(HistoryError::Incomplete(_))));
+    write_lines(&base, &[header("", 0), start("one", 1), start("two", 2)]);
+    assert!(matches!(read_rollout(&edited), Err(HistoryError::Incomplete(_))));
+}
+
 #[test]
 fn nested_forks_follow_ordinals_and_refuse_missing_positions_and_cycles() {
     let temp = tempfile::tempdir().unwrap();

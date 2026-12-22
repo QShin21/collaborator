@@ -83,15 +83,20 @@ pub(crate) fn last_check(app: &App, thread_id: &str) -> Option<(Checked, u32)> {
     Some((checked, row.goal_version))
 }
 
-pub(crate) fn standing(app: &App, thread_id: &str, advice: &[AdviceRow]) -> Option<Standing> {
+pub(crate) fn standing(app: &App, thread_id: &str) -> Option<Standing> {
     let check = last_check(app, thread_id);
-    let conclusion = advice.iter().rev().find(|a| a.kind == s::ADVICE_CONCLUSION && a.round_id.is_some());
+    let conclusion = app.store.last_conclusion(thread_id).ok().flatten();
     let from_review = conclusion.and_then(|row| {
+        let round = app.store.round(row.round_id?).ok()??;
+        let turn = app.store.turn_by_number(thread_id, row.turn_number).ok()??;
+        if !round.applies_to(&turn) {
+            return None;
+        }
         let verdict = verdict_of(&row.basis)?;
         let newer_check = check.as_ref().is_some_and(|(checked, version)| checked.turn > row.turn_number || *version > row.goal_version);
         (!newer_check).then(|| Standing {
             verdict,
-            reason: row.text.clone(),
+            reason: row.text,
             turn: row.turn_number,
             goal_version: row.goal_version,
             round_id: row.round_id,
@@ -115,10 +120,15 @@ pub(crate) fn standing(app: &App, thread_id: &str, advice: &[AdviceRow]) -> Opti
     })
 }
 
-/// The user is sending a message: attach what the reviewers have said and the assistant has not
-/// been told. Returns the text for the assistant. Nothing is read from the host here, so the
-/// message is not held up.
-pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64) -> Option<String> {
+pub(crate) struct PendingRelay {
+    relayed: deliver::RelayText,
+    ids: Vec<i64>,
+    told_turn: u32,
+}
+
+/// Work out whether there is anything to attach before waiting for the host's history.
+/// `before` counts the turns before this message, which may already be on record itself.
+pub(crate) fn pending_relay(app: &App, settings: &Settings, thread: &ThreadRow, before: u32) -> Option<PendingRelay> {
     if !settings.auto_relay || stored_scope(settings, thread) != Scope::Ready {
         return None;
     }
@@ -126,12 +136,11 @@ pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64
     let version = thread.state.goal_version();
     // Only what was said about the last turn or two: older remarks are about a conversation that
     // has moved on.
-    let recent_from = thread.turns_seen.saturating_sub(1);
+    let recent_from = before.saturating_sub(1);
     let advice = app.store.live_advice(thread_id).ok()?;
     let fresh = |a: &&AdviceRow| a.state == s::ADVICE_NEW && a.goal_version == version && a.turn_number >= recent_from;
 
-    let standing =
-        standing(app, thread_id, &advice).filter(|st| (!st.verdict.is_ok() || st.conclusion_new) && st.goal_version == version && st.turn >= recent_from);
+    let standing = standing(app, thread_id).filter(|st| (!st.verdict.is_ok() || st.conclusion_new) && st.goal_version == version && st.turn >= recent_from);
     let direction = standing.filter(|st| match st.conclusion_id {
         Some(_) => st.conclusion_new,
         None => st.turn > thread.extra.relayed_check_turn,
@@ -157,16 +166,22 @@ pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64
 
     let mut ids: Vec<i64> = steps.iter().chain(&rework).map(|a| a.id).collect();
     ids.extend(direction.as_ref().and_then(|st| st.conclusion_id));
+    Some(PendingRelay { relayed, ids, told_turn: direction.as_ref().map(|st| st.turn).unwrap_or(0) })
+}
+
+pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, turn_id: &str, turn: u32, pending: PendingRelay, now: i64) -> String {
+    let PendingRelay { relayed, ids, told_turn } = pending;
+    let thread_id = thread.thread_id.as_str();
+    let version = thread.state.goal_version();
     for id in &ids {
         log_db("advice could not be updated", app.store.set_advice_state(*id, s::ADVICE_RELAYED, now));
     }
     let summary = format!("已自动转达 {} 条意见", relayed.count);
-    let round = log_db("a relay could not be recorded", app.store.add_round(thread_id, s::ROUND_KIND_RELAY, "relay", thread.turns_seen + 1, version, "", now));
+    let round = log_db("a relay could not be recorded", app.store.add_round(thread_id, s::ROUND_KIND_RELAY, "relay", turn, version, "", now));
     if let Some(round) = round {
-        let detail = json!({ "text": relayed.text, "advice_ids": ids, "count": relayed.count });
+        let detail = json!({ "text": relayed.text, "advice_ids": ids, "count": relayed.count, "turn_id": turn_id, "check_turn": told_turn });
         log_db("a relay could not be recorded", app.store.finish_round(round, s::ROUND_DONE, &summary, &detail, now));
     }
-    let told_turn = direction.as_ref().map(|st| st.turn).unwrap_or(0);
     log_db(
         "thread facts could not be saved",
         app.store.update_extra(thread_id, |extra| {
@@ -179,7 +194,7 @@ pub(crate) fn relay(app: &App, settings: &Settings, thread: &ThreadRow, now: i64
         tell(app, thread_id, &key, &deliver::notice_relay(relayed.count, !thread.relay_notified && !settings.notify_every_relay));
         log_db("thread facts could not be saved", app.store.set_relay_notified(thread_id));
     }
-    Some(relayed.text)
+    relayed.text
 }
 
 /// A turn is ending: should its end wait for the check? When yes, the gate is marked as waiting
@@ -266,6 +281,7 @@ pub(crate) async fn gate_wait(app: &App, params: &Value) -> Result<Value, RpcErr
     // The user can pause or withdraw consent while the check is in flight.
     let settings = app.store.settings().map_err(db)?;
     let reason = if row.check_status == s::CHECK_DONE
+        && app.store.turn_by_number(&thread_id, row.number).map_err(db)?.is_some_and(|latest| latest.turn_id == turn_id)
         && row.goal_version == thread.state.goal_version()
         && settings.auto_gate
         && stored_scope(&settings, &thread) == Scope::Ready

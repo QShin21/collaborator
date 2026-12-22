@@ -455,8 +455,7 @@ pub(crate) fn open_settings(app: &App) -> Result<Value, RpcError> {
 fn recent(app: &App) -> Result<Vec<Value>, RpcError> {
     let mut threads = Vec::new();
     for thread in app.store.recent_threads(RECENT_THREADS).map_err(db)? {
-        let advice = app.store.live_advice(&thread.thread_id).map_err(db)?;
-        let standing = giveback::standing(app, &thread.thread_id, &advice);
+        let standing = giveback::standing(app, &thread.thread_id);
         threads.push(json!({
             "title": thread.title,
             "cwd": thread.cwd,

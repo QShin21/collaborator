@@ -153,7 +153,7 @@ async fn excluding_a_project_during_a_check_prevents_follow_up_requests() {
     bench.models.replace(1, Kind::Quick, Ok(quick("claims_done", "on_track", "完成")));
     talk.says("继续").await;
     *lock(&delay.hold) = Some(Kind::Quick);
-    bench.hook_only("race", talk.end(vec![said("完成")]));
+    bench.hook_only("race", talk.end(vec![said("完成")])).await;
     delay.wait().await;
     let before = bench.sent();
     bench.call("home.settings_update", json!({"args":{"patch":{"excluded_dirs":["/work"]}}})).await.unwrap();

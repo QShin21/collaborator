@@ -77,7 +77,7 @@ async fn pausing_while_the_gate_waits_releases_the_turn() {
     let mut talk = Talk::new(&bench, "gate");
     talk.says("继续").await;
     *lock(&delay.hold) = Some(Kind::Quick);
-    let answer = bench.hook_only("gate", talk.end(vec![said("结束")]));
+    let answer = bench.hook_only("gate", talk.end(vec![said("结束")])).await;
     assert_eq!(answer["gate_wait_ms"], 60000);
     delay.wait().await;
     let args = json!({"token":bench.app.tokens.issue("gate"),"paused":true});

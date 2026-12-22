@@ -82,13 +82,13 @@ impl Bench {
 
     /// A hook event arrives; everything it sets off has finished when this returns.
     async fn hook(&self, thread: &str, event: HookEvent) -> Value {
-        let answer = self.hook_only(thread, event);
+        let answer = self.hook_only(thread, event).await;
         self.app.settle().await;
         answer
     }
 
     /// A hook event arrives and is answered. The work it sets off goes on.
-    fn hook_only(&self, thread: &str, event: HookEvent) -> Value {
+    async fn hook_only(&self, thread: &str, event: HookEvent) -> Value {
         let envelope = HookEnvelope {
             thread_id: thread.into(),
             session_id: Some(thread.into()),
@@ -97,7 +97,7 @@ impl Bench {
             agent_id: None,
             event,
         };
-        intake::hook(&self.app, &json!({ "envelope": envelope, "host": {} })).unwrap()
+        intake::hook(&self.app, &json!({ "envelope": envelope, "host": {} })).await.unwrap()
     }
 
     /// A request from the panel of `thread`, the way the MCP server passes it on.
@@ -674,7 +674,7 @@ async fn the_gate_holds_the_end_of_a_turn_and_sends_the_assistant_back_once() {
 
     // The turn ends. The hook is told to come back and wait, and the check starts.
     let stop = talk.end(vec![ran("cargo test import", 101, "test resume_twice ... FAILED"), said("导入已经全部完成。")]);
-    let held = bench.hook_only("th-1", stop);
+    let held = bench.hook_only("th-1", stop).await;
     assert_eq!(held, json!({ "output": {}, "gate_wait_ms": 60_000 }));
     assert_eq!(bench.snapshot("th-1")["activity"]["gate"]["text"], "正在核实本轮结果，GPT 暂未结束");
     let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
@@ -724,7 +724,7 @@ async fn the_gate_lets_a_turn_end_when_reviewers_disagree_nobody_answers_or_time
     let mut talk = Talk::new(&bench, "th-1");
     talk.says("给订单导入加断点续传").await;
     let stop = talk.end(vec![said("加好了游标表。")]);
-    assert_eq!(bench.hook_only("th-1", stop)["gate_wait_ms"], 60_000);
+    assert_eq!(bench.hook_only("th-1", stop).await["gate_wait_ms"], 60_000);
     let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
     assert_eq!(verdict, json!({}), "the turn ends");
     bench.app.settle().await;
@@ -738,7 +738,7 @@ async fn the_gate_lets_a_turn_end_when_reviewers_disagree_nobody_answers_or_time
     let mut talk = Talk::new(&bench, "th-1");
     talk.says("给订单导入加断点续传").await;
     let stop = talk.end(vec![said("加好了游标表。")]);
-    bench.hook_only("th-1", stop);
+    bench.hook_only("th-1", stop).await;
     let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id() })).await.unwrap();
     assert_eq!(verdict.get("block_reason"), None);
     assert!(verdict["system_message"].as_str().unwrap().contains("连不上"), "{verdict}");
@@ -749,7 +749,7 @@ async fn the_gate_lets_a_turn_end_when_reviewers_disagree_nobody_answers_or_time
     talk.says("给订单导入加断点续传").await;
     lock(&bench.app.lanes).running.insert("th-1".to_string());
     let stop = talk.end(vec![said("加好了游标表。")]);
-    assert_eq!(bench.hook_only("th-1", stop)["gate_wait_ms"], 60_000);
+    assert_eq!(bench.hook_only("th-1", stop).await["gate_wait_ms"], 60_000);
     let verdict = bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 30 })).await.unwrap();
     assert_eq!(verdict, json!({}));
     assert_eq!(bench.snapshot("th-1")["activity"]["gate"]["text"], "评审未及时完成，本轮已结束。");
@@ -1346,7 +1346,7 @@ async fn the_history_is_waited_for_when_it_lags_behind_the_events() {
     let stop = talk.end(vec![said("加了游标表，测试通过。")]);
     talk.turns = lagging;
     talk.publish();
-    bench.hook_only("th-1", stop);
+    bench.hook_only("th-1", stop).await;
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     assert_eq!(bench.count(Kind::Quick), 0, "a turn is not judged without its ending");
     talk.turns.last_mut().unwrap().items.push(said("加了游标表，测试通过。"));
@@ -1741,12 +1741,98 @@ fn check_long_course(snap: &Value) {
     assert!(options.iter().all(|option| len(&option["cost"]) >= 20));
 }
 
+async fn looping() -> Value {
+    let mut models = Scripted::new().answer(1, Kind::Intake, new_task()).answer(1, Kind::Intake, follow_up());
+    for (verdict, conclusion) in [
+        ("maybe_off", "加长等待时间没有解决重复写入，先核对恢复时读到了哪个批次号。"),
+        ("looping", "连续三次重跑都多出同一笔订单。请停下重试，检查恢复时是否又处理了上次已提交的最后一行。"),
+    ] {
+        let review = json!({ "verdict": verdict, "summary": conclusion });
+        let mut first = review.clone();
+        let mut synthesis = json!({ "verdict": verdict, "conclusion": conclusion });
+        if verdict == "looping" {
+            first["next_steps"] = json!([{
+                "text": "先打印恢复时读到的批次号，再查第 250 号订单属于哪一批",
+                "done_when": "能说清这笔订单为什么被写了两次",
+                "basis": "第 3 到第 5 轮重复的都是同一笔订单"
+            }]);
+            synthesis["next_step_ids"] = json!(["N1"]);
+        }
+        models = models.answer(1, Kind::Review, first).answer(2, Kind::Review, review).answer(1, Kind::Synthesis, synthesis);
+    }
+    let bench = Bench::new(settings(2), models);
+    let mut talk = Talk::new(&bench, "th-1");
+    for (verdict, prompt, reply, reason) in [
+        ("on_track", "给订单导入加断点续传，重跑不能重复写入。", "按文件指纹查找上次提交的批次号。", "已确定如何找到同一份文件的断点"),
+        ("on_track", "保证订单和进度一起提交。", "订单和批次号已经放在同一事务中。", "事务回滚时不会留下错误的进度"),
+        ("on_track", "模拟导入中断再恢复。", "补了恢复测试，预期 500 行，实际写入 501 行。", "测试复现了恢复后多写一行的问题"),
+        ("maybe_off", "查一下多出的那一行。", "把等待时间调到两秒又跑了一次，还是 501 行。", "只调整了等待时间，还没有查重复行的来源"),
+        ("looping", "核对断点对应的订单号。", "等五秒再跑一次，仍然是 501 行，重复的还是第 250 号订单。", "反复延长等待时间，重复写入的仍是第 250 号订单"),
+    ] {
+        let second = if verdict == "looping" { "三次都只改等待时间，没有去看断点读到了哪一批" } else { reason };
+        bench.models.replace(1, Kind::Quick, Ok(quick("continue", verdict, reason)));
+        bench.models.replace(2, Kind::Quick, Ok(quick("continue", verdict, second)));
+        talk.turn(prompt, vec![said(reply)]).await;
+    }
+    let snap = bench.snapshot("th-1");
+    let points = snap["trail"].as_array().unwrap();
+    assert_eq!(points.iter().map(|p| p["verdict"].as_str().unwrap()).collect::<Vec<_>>(), ["on_track", "on_track", "on_track", "maybe_off", "looping"]);
+    assert_eq!(snap["top"]["turn"], 5);
+    assert_eq!(snap["top"]["from_review"], snap["direction"]["review"]["round_id"]);
+    assert!(snap["top"]["from_review"].is_number());
+    assert!(snap["top"]["reason"].as_str().unwrap().contains("连续三次重跑"));
+    assert_ne!(points[3]["reason"], points[4]["reason"]);
+    let notes = &snap["direction"]["notes"];
+    assert_ne!(notes[0]["reason"], notes[1]["reason"]);
+    assert!(snap["advice"]["items"][0]["text"].as_str().unwrap().contains("第 250 号订单"));
+    snap
+}
+
 #[tokio::test]
 async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     let mut samples = Samples(Vec::new());
     let course = long_course().await;
     check_long_course(&course);
     samples.keep("panel.long-course", course);
+    samples.keep("panel.looping", looping().await);
+
+    // The reviewers have not inferred a goal from the opening message yet.
+    let camera = Camera::default();
+    let models = Scripted::new()
+        .answer(1, Kind::Intake, follow_up())
+        .script(1, Kind::Quick, camera.then("panel.first-checking", quick("continue", "on_track", "在查导入流程")))
+        .answer(2, Kind::Quick, quick("continue", "on_track", "在定位批次提交的位置"));
+    let bench = Bench::new(settings(2), models);
+    camera.watch(&bench);
+    Talk::new(&bench, "th-1").turn("看看现在订单导入中断后会怎样。", vec![said("目前会从第一行重新导入。")]).await;
+    camera.develop(&mut samples);
+
+    // Pausing leaves the unanswered question and the suggestion available.
+    let models = drifting();
+    models.replace(1, Kind::Review, Ok(and(strict_review(), json!({ "rework": [] }))));
+    models.replace(2, Kind::Review, Ok(and(mild_review(), json!({ "next_steps": [] }))));
+    let bench = Bench::new(settings(2), models);
+    two_turns(&mut Talk::new(&bench, "th-1")).await;
+    bench.panel("pause", "th-1", json!({ "paused": true })).await.unwrap();
+    let paused = bench.snapshot("th-1");
+    assert_eq!(paused["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(paused["advice"]["items"].as_array().unwrap().len(), 1);
+    samples.keep("panel.paused-pending", paused);
+
+    // The user edits the message that led off course. The old review stays as a record only.
+    let bench = Bench::new(settings(2), drifting());
+    let mut talk = Talk::new(&bench, "th-1");
+    two_turns(&mut talk).await;
+    let old = bench.snapshot("th-1")["reviews"]["items"][0]["id"].clone();
+    talk.turns.pop();
+    let prompt = "继续，只补断点续传的测试，别动索引";
+    talk.begin(prompt);
+    talk.turns.last_mut().unwrap().id = "turn-2-edited".into();
+    talk.publish();
+    bench.hook("th-1", HookEvent::UserPromptSubmit { turn_id: talk.turn_id(), prompt: prompt.into() }).await;
+    talk.answers(vec![ran("cargo test import", 0, "test resume_twice ... ok"), said("补了中断后重跑的测试，没有多出订单。")]).await;
+    samples.keep("panel.edited", bench.snapshot("th-1"));
+    samples.panel("review-detail.edited", &bench, "review_detail", "th-1", json!({ "round_id": old })).await;
 
     // A conversation that starts well and then drifts, with two reviewers.
     let bench = Bench::new(settings(2), drifting());
@@ -1884,7 +1970,7 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     let mut talk = Talk::new(&bench, "th-1");
     talk.says("给订单导入加断点续传").await;
     let stop = talk.end(vec![ran("cargo test import", 101, "test resume_twice ... FAILED"), said("导入已经全部完成。")]);
-    bench.hook_only("th-1", stop);
+    bench.hook_only("th-1", stop).await;
     samples.keep("panel.gate-waiting", bench.snapshot("th-1"));
     bench.call("gate_wait", json!({ "thread_id": "th-1", "turn_id": talk.turn_id(), "wait_ms": 60_000 })).await.unwrap();
     bench.app.settle().await;
@@ -2226,6 +2312,22 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
     }
     // The shots show the moment they were taken for.
     for (name, what, shown) in [
+        ("panel.first-checking", "/top/status/turn", json!(1)),
+        ("panel.first-checking", "/top/status/code", json!("checking")),
+        ("panel.first-checking", "/top/verdict", Value::Null),
+        ("panel.first-checking", "/goal", Value::Null),
+        ("panel.first-checking", "/trail", json!([])),
+        ("panel.paused-pending", "/paused", json!(true)),
+        ("panel.paused-pending", "/decisions/0/status", json!("pending")),
+        ("panel.paused-pending", "/decisions/0/stale", json!(false)),
+        ("panel.paused-pending", "/advice/items/0/state", json!("new")),
+        ("panel.edited", "/top/verdict", json!("on_track")),
+        ("panel.edited", "/trail/1/reviewed", json!(false)),
+        ("panel.edited", "/decisions", json!([])),
+        ("panel.edited", "/reviews/items/0/superseded", json!(true)),
+        ("review-detail.edited", "/round/superseded", json!(true)),
+        ("panel.looping", "/top/verdict", json!("looping")),
+        ("panel.looping", "/trail/4/reviewed", json!(true)),
         ("panel.planning", "/plans/state", json!("planning")),
         ("panel.comparing", "/plans/state", json!("comparing")),
         ("panel.ask-busy", "/ask/busy", json!(true)),
@@ -2236,7 +2338,7 @@ async fn the_samples_for_the_pages_are_what_the_worker_answers() {
         let shot = &samples.0.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name} was not taken")).1;
         assert_eq!(shot.pointer(what), Some(&shown), "{name} {what}");
     }
-    assert_eq!(samples.0.len(), 77);
+    assert_eq!(samples.0.len(), 82);
     samples.write();
 }
 
@@ -2350,4 +2452,5 @@ mod relay;
 mod replay;
 mod requests;
 mod scope;
+mod stale_reviews;
 mod triggers;

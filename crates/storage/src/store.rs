@@ -202,6 +202,7 @@ pub struct TurnRow {
     pub status: TurnStatus,
     pub started_ms: Option<i64>,
     pub completed_ms: Option<i64>,
+    /// The last completed check owns this version even while a retry is running or failed.
     pub goal_version: u32,
     pub check_status: String,
     pub check_error: Option<String>,
@@ -224,6 +225,17 @@ pub struct RoundRow {
     pub detail: Value,
     pub created_ms: i64,
     pub finished_ms: Option<i64>,
+}
+
+impl RoundRow {
+    pub fn superseded(&self) -> bool {
+        self.detail["superseded"] == true
+    }
+
+    /// A recheck only replaces a review once it has actually answered for a newer goal.
+    pub fn applies_to(&self, turn: &TurnRow) -> bool {
+        !self.superseded() && self.thread_id == turn.thread_id && self.turn_number == turn.number && turn.goal_version <= self.goal_version
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -279,6 +291,9 @@ pub struct NewAdvice<'a> {
     pub basis: &'a str,
     pub seats: &'a [Seat],
     pub created_ms: i64,
+    /// What was found about a later turn stands in its place. It is kept for the case that an
+    /// edit discards that turn.
+    pub superseded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -822,12 +837,26 @@ impl Store {
         started_ms: Option<i64>,
         completed_ms: Option<i64>,
     ) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO turn (thread_id, turn_id, number, status, started_ms, completed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (thread_id, turn_id) DO UPDATE SET number = excluded.number, status = excluded.status,
-                 started_ms = COALESCE(excluded.started_ms, started_ms), completed_ms = COALESCE(excluded.completed_ms, completed_ms)",
-            params![thread_id, turn_id, number, turn_status_str(status), started_ms, completed_ms],
-        )?;
+        let mut conn = self.conn();
+        let values = params![thread_id, turn_id, number, turn_status_str(status), started_ms, completed_ms];
+        let updated = conn
+            .prepare_cached(
+                "UPDATE turn SET number = ?3, status = ?4, started_ms = COALESCE(?5, started_ms), completed_ms = COALESCE(?6, completed_ms)
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            )?
+            .execute(values)?;
+        if updated != 0 {
+            return Ok(());
+        }
+        // The replacement can be visible before the next full history read removes its
+        // predecessor. Host timestamps are optional and too coarse to order these edits.
+        let tx = conn.transaction()?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE thread_id = ?1 AND number = ?2)", params![thread_id, number], |r| r.get(0))? {
+            Self::withdraw_relays(&tx, thread_id, number, &[turn_id], 0)?;
+            Self::retire_from(&tx, thread_id, number)?;
+        }
+        tx.execute("INSERT INTO turn (thread_id, turn_id, number, status, started_ms, completed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", values)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -857,19 +886,171 @@ impl Store {
             .optional()?)
     }
 
-    /// Forget turns the history no longer has (a conversation that was rolled back).
-    pub fn drop_turns_except(&self, thread_id: &str, keep: &[&str]) -> Result<usize> {
-        let conn = self.conn();
-        let known: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT turn_id FROM turn WHERE thread_id = ?1")?;
-            let rows = stmt.query_map([thread_id], |r| r.get::<_, String>(0))?;
+    /// The host drops attached context along with the message that carried it, so what a relay
+    /// said is due again once that message is gone. The number of a relay can be a guess made
+    /// while the history was slow: it never says which turns are gone.
+    /// `shown`: how many turns a history without that message already has.
+    fn withdraw_relays(conn: &Connection, thread_id: &str, first: u32, keep: &[&str], shown: usize) -> Result<()> {
+        let gone = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM round WHERE thread_id = ?1 AND kind = 'relay' AND detail_json ->> 'superseded' IS NOT 1
+                 AND (turn_number >= ?2 OR (detail_json ->> 'turn_id' IS NOT NULL AND turn_number <= ?4))
+                 AND COALESCE(detail_json ->> 'turn_id', '') NOT IN (SELECT value FROM json_each(?3))
+                 AND COALESCE(detail_json ->> 'turn_id', '') != (SELECT COALESCE(extra_json ->> 'active_turn', '-') FROM thread WHERE thread_id = ?1)",
+            )?;
+            let rows = stmt.query_map(params![thread_id, first, serde_json::to_string(keep)?, shown as i64], |r| r.get::<_, i64>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut removed = 0;
-        for turn_id in known.iter().filter(|id| !keep.contains(&id.as_str())) {
-            removed += conn.execute("DELETE FROM turn WHERE thread_id = ?1 AND turn_id = ?2", params![thread_id, turn_id])?;
+        if gone.is_empty() {
+            return Ok(());
         }
-        Ok(removed)
+        let gone = serde_json::to_string(&gone)?;
+        conn.execute(
+            // Not what has been replaced since, nor (0.5.0 retired nothing) what was said about a
+            // message that had itself been edited: its turn began after the advice. A later turn
+            // replaces what was said about an earlier one, whichever answer came in last. A review
+            // that was merged again, or a turn that was checked again, replaced its own.
+            "UPDATE advice SET state = 'new', delivered_ms = NULL WHERE thread_id = ?1 AND state = 'relayed' AND turn_number < ?3 AND id IN (
+                 SELECT a.value FROM round r, json_each(r.detail_json, '$.advice_ids') a WHERE r.id IN (SELECT value FROM json_each(?2)))
+             AND NOT EXISTS (
+                 SELECT 1 FROM round b WHERE b.thread_id = ?1 AND b.kind = 'review' AND b.turn_number < ?3
+                     AND ((b.goal_version, b.turn_number, b.finished_ms) > (advice.goal_version, advice.turn_number, advice.created_ms)
+                         OR ((b.goal_version, b.turn_number, b.finished_ms) = (advice.goal_version, advice.turn_number, advice.created_ms)
+                             AND b.id IS NOT advice.round_id))
+                     AND b.status IN ('done', 'partial', 'synthesis_failed') AND b.detail_json ->> 'superseded' IS NOT 1)
+             AND NOT (kind = 'next_step' AND EXISTS (
+                 SELECT 1 FROM turn c WHERE c.thread_id = ?1 AND c.number < ?3 AND c.check_status = 'done'
+                     AND (c.goal_version, c.number, c.checked_ms) > (advice.goal_version, advice.turn_number, advice.created_ms)))
+             AND NOT EXISTS (
+                 SELECT 1 FROM turn t WHERE t.thread_id = ?1 AND t.number = advice.turn_number AND t.started_ms > advice.created_ms)",
+            params![thread_id, gone, first],
+        )?;
+        // The rest has been replaced, but it is no longer in the conversation either: it is due
+        // again when a later edit discards what replaced it.
+        conn.execute(
+            "UPDATE advice SET state = 'superseded', delivered_ms = NULL WHERE thread_id = ?1 AND state = 'relayed' AND turn_number < ?3 AND id IN (
+                 SELECT a.value FROM round r, json_each(r.detail_json, '$.advice_ids') a WHERE r.id IN (SELECT value FROM json_each(?2)))",
+            params![thread_id, gone, first],
+        )?;
+        conn.execute(
+            "UPDATE round SET detail_json = json_set(detail_json, '$.superseded', json('true')) WHERE id IN (SELECT value FROM json_each(?1))",
+            [&gone],
+        )?;
+        conn.execute(
+            "UPDATE thread SET version = version + 1, extra_json = json_set(extra_json,
+                '$.relayed_check_turn', COALESCE((SELECT MIN(COALESCE(thread.extra_json ->> 'relayed_check_turn', 0),
+                        MAX(MIN(COALESCE(detail_json ->> 'check_turn', turn_number - 1)) - 1, 0))
+                    FROM round WHERE id IN (SELECT value FROM json_each(?2)) AND detail_json ->> 'check_turn' IS NOT 0),
+                    extra_json ->> 'relayed_check_turn', 0),
+                '$.last_relay_round', (SELECT MAX(id) FROM round WHERE thread_id = ?1 AND kind = 'relay'
+                    AND status = 'done' AND detail_json ->> 'superseded' IS NOT 1))
+             WHERE thread_id = ?1",
+            params![thread_id, gone],
+        )?;
+        Ok(())
+    }
+
+    /// Retire the discarded branch in the same transaction as the edit. Keep the review
+    /// records and costs for inspection, and leave every choice the user already made alone.
+    fn retire_from(conn: &Connection, thread_id: &str, first: u32) -> Result<()> {
+        conn.execute(
+            "UPDATE round SET detail_json = json_set(detail_json, '$.superseded', json('true'))
+             WHERE thread_id = ?1 AND turn_number >= ?2 AND kind IN ('review', 'compare', 'proposal')",
+            params![thread_id, first],
+        )?;
+        // What a review of a kept turn said, never sent because a discarded turn had replaced it.
+        conn.execute(
+            "UPDATE advice SET state = 'new' WHERE thread_id = ?1 AND state = 'superseded' AND delivered_ms IS NULL AND turn_number BETWEEN ?2 - 2 AND ?2 - 1
+             AND goal_version = (SELECT COALESCE(state_json ->> '$.goal.version', 0) FROM thread WHERE thread_id = ?1)
+             AND EXISTS (SELECT 1 FROM round r WHERE r.id = advice.round_id AND r.detail_json ->> 'superseded' IS NOT 1)
+             AND NOT EXISTS (
+                 SELECT 1 FROM round b WHERE b.thread_id = ?1 AND b.kind = 'review' AND b.turn_number < ?2
+                     AND ((b.goal_version, b.turn_number, b.finished_ms) > (advice.goal_version, advice.turn_number, advice.created_ms)
+                         OR ((b.goal_version, b.turn_number, b.finished_ms) = (advice.goal_version, advice.turn_number, advice.created_ms)
+                             AND b.id IS NOT advice.round_id))
+                     AND b.status IN ('done', 'partial', 'synthesis_failed') AND b.detail_json ->> 'superseded' IS NOT 1)
+             AND NOT (kind = 'next_step' AND EXISTS (
+                 SELECT 1 FROM turn c WHERE c.thread_id = ?1 AND c.number < ?2 AND c.check_status = 'done'
+                     AND (c.goal_version, c.number, c.checked_ms) > (advice.goal_version, advice.turn_number, advice.created_ms)))
+             AND NOT EXISTS (
+                 SELECT 1 FROM turn t WHERE t.thread_id = ?1 AND t.number = advice.turn_number AND t.started_ms > advice.created_ms)",
+            params![thread_id, first],
+        )?;
+        conn.execute("UPDATE advice SET state = 'superseded' WHERE thread_id = ?1 AND turn_number >= ?2 AND state != 'superseded'", params![thread_id, first])?;
+        conn.execute("UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND turn_number >= ?2 AND status = 'pending'", params![thread_id, first])?;
+        // Clear per-turn notice keys as well, so they neither announce a discarded
+        // question nor suppress a new warning on the same number.
+        conn.execute(
+            "DELETE FROM notice WHERE thread_id = ?1 AND key IN (
+                 SELECT 'direction:' || number FROM turn WHERE thread_id = ?1 AND number >= ?2
+                 UNION ALL SELECT 'decision:goal:' || number FROM turn WHERE thread_id = ?1 AND number >= ?2
+                 UNION ALL SELECT 'decision:turn:' || number FROM turn WHERE thread_id = ?1 AND number >= ?2
+                 UNION ALL SELECT 'decision:round:' || id FROM round WHERE thread_id = ?1 AND turn_number >= ?2
+             )",
+            params![thread_id, first],
+        )?;
+        conn.execute(
+            "UPDATE thread SET version = version + 1,
+                last_review_turn = COALESCE((SELECT MAX(turn_number) FROM round WHERE thread_id = ?1 AND kind IN ('review', 'compare')
+                    AND turn_number < ?2 AND status IN ('done', 'partial', 'synthesis_failed') AND detail_json ->> 'superseded' IS NOT 1), 0)
+             WHERE thread_id = ?1",
+            params![thread_id, first],
+        )?;
+        Ok(())
+    }
+
+    /// Forget turns the history no longer has (a conversation that was rolled back).
+    pub fn drop_turns_except(&self, thread_id: &str, keep: &[&str]) -> Result<usize> {
+        let mut conn = self.conn();
+        let known = {
+            let mut stmt = conn.prepare("SELECT turn_id, number FROM turn WHERE thread_id = ?1 ORDER BY number, rowid")?;
+            let rows = stmt.query_map([thread_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let kept: std::collections::HashSet<_> = keep.iter().copied().collect();
+        let removed: Vec<_> = known.iter().filter(|(id, _)| !kept.contains(id.as_str())).collect();
+        // Dropping a shadowed row must not retire results already made for its replacement.
+        let first = known.chunk_by(|a, b| a.1 == b.1).filter_map(|edits| edits.last()).find(|(id, _)| !kept.contains(id.as_str())).map(|(_, number)| *number);
+        let tx = conn.transaction()?;
+        // A busy lane may never have recorded the message that carried a relay. A history that has
+        // the newest message is complete, so the guessed number of a relay does not matter then.
+        let newest: Option<String> = tx
+            .query_row("SELECT turn_id FROM event WHERE thread_id = ?1 AND name = 'UserPromptSubmit' ORDER BY id DESC LIMIT 1", [thread_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let shown = if newest.is_some_and(|id| kept.contains(id.as_str())) { u32::MAX as usize } else { keep.len() };
+        Self::withdraw_relays(&tx, thread_id, first.unwrap_or(u32::MAX), keep, shown)?;
+        if let Some(first) = first {
+            Self::retire_from(&tx, thread_id, first)?;
+        }
+        // 0.5.0 kept the number of a turn that had been rolled back since. No check could pass that.
+        tx.execute(
+            "UPDATE thread SET extra_json = json_set(extra_json, '$.relayed_check_turn', ?2) WHERE thread_id = ?1 AND extra_json ->> 'relayed_check_turn' > ?2",
+            params![thread_id, keep.len() as i64],
+        )?;
+        // It dropped nothing but the rows of such turns. What was found about them would outrank what
+        // is found about the turns that get their numbers next.
+        let mut left = tx.execute(
+            "UPDATE round SET detail_json = json_set(detail_json, '$.superseded', json('true'))
+             WHERE thread_id = ?1 AND turn_number > ?2 AND kind IN ('review', 'compare', 'proposal') AND detail_json ->> 'superseded' IS NOT 1",
+            params![thread_id, keep.len() as i64],
+        )?;
+        left += tx.execute(
+            "UPDATE advice SET state = 'superseded' WHERE thread_id = ?1 AND turn_number > ?2 AND state != 'superseded'",
+            params![thread_id, keep.len() as i64],
+        )?;
+        left += tx.execute(
+            "UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND turn_number > ?2 AND status = 'pending'",
+            params![thread_id, keep.len() as i64],
+        )?;
+        if left > 0 {
+            tx.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [thread_id])?;
+        }
+        for (turn_id, _) in &removed {
+            tx.execute("DELETE FROM turn WHERE thread_id = ?1 AND turn_id = ?2", params![thread_id, turn_id])?;
+        }
+        tx.commit()?;
+        Ok(removed.len())
     }
 
     /// A check of an earlier edit no longer stands, even if its replacement failed.
@@ -903,7 +1084,7 @@ impl Store {
         let conn = self.conn();
         conn.execute(
             "UPDATE turn SET check_status = ?3, check_error = ?4, fingerprint = COALESCE(?5, fingerprint), merged_json = COALESCE(?6, merged_json),
-                    goal_version = ?7, checked_ms = ?8
+                    goal_version = CASE WHEN ?3 = 'done' THEN ?7 ELSE goal_version END, checked_ms = ?8
              WHERE thread_id = ?1 AND turn_id = ?2",
             params![thread_id, turn_id, status, error, fingerprint, merged.map(|m| m.to_string()), goal_version, now_ms],
         )?;
@@ -949,10 +1130,22 @@ impl Store {
         Ok(id)
     }
 
+    /// A queued review can start after intake or a restart. Bind it to the input the
+    /// models will see, unless the request itself belongs to a discarded branch.
+    pub fn start_queued_review(&self, thread_id: &str, id: i64, turn: u32, goal_version: u32) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE round SET turn_number = ?3, goal_version = ?4, status = 'running', finished_ms = NULL
+             WHERE thread_id = ?1 AND id = ?2 AND kind = 'review' AND detail_json ->> 'superseded' IS NOT 1",
+            params![thread_id, id, turn, goal_version],
+        )? != 0)
+    }
+
     pub fn finish_round(&self, round_id: i64, status: &str, summary: &str, detail: &Value, now_ms: i64) -> Result<()> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE round SET status = ?2, summary = ?3, detail_json = ?4, finished_ms = ?5 WHERE id = ?1",
+            "UPDATE round SET status = ?2, summary = ?3,
+                 detail_json = CASE WHEN detail_json ->> 'superseded' THEN json_set(?4, '$.superseded', json('true')) ELSE ?4 END,
+                 finished_ms = ?5 WHERE id = ?1",
             params![round_id, status, summary, detail.to_string(), now_ms],
         )?;
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM round WHERE id = ?1)", [round_id])?;
@@ -965,9 +1158,19 @@ impl Store {
 
     /// Rounds of a thread, newest first. `before_id` pages backwards.
     pub fn rounds(&self, thread_id: &str, kinds: &[&str], before_id: Option<i64>, limit: u32) -> Result<Vec<RoundRow>> {
+        self.round_page(thread_id, kinds, before_id, limit, false)
+    }
+
+    /// Discarded rounds remain in the record but must not crowd live reviews out of a page.
+    pub fn current_rounds(&self, thread_id: &str, kinds: &[&str], limit: u32) -> Result<Vec<RoundRow>> {
+        self.round_page(thread_id, kinds, None, limit, true)
+    }
+
+    fn round_page(&self, thread_id: &str, kinds: &[&str], before_id: Option<i64>, limit: u32, current: bool) -> Result<Vec<RoundRow>> {
         let conn = self.conn();
         let kind_list = kinds.iter().map(|k| format!("'{}'", k.replace('\'', ""))).collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT {ROUND_COLUMNS} FROM round WHERE thread_id = ?1 AND kind IN ({kind_list}) AND id < ?2 ORDER BY id DESC LIMIT ?3");
+        let filter = if current { "AND detail_json ->> 'superseded' IS NOT 1" } else { "" };
+        let sql = format!("SELECT {ROUND_COLUMNS} FROM round WHERE thread_id = ?1 AND kind IN ({kind_list}) AND id < ?2 {filter} ORDER BY id DESC LIMIT ?3");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![thread_id, before_id.unwrap_or(i64::MAX), limit], round_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1063,9 +1266,21 @@ impl Store {
     pub fn add_advice(&self, a: &NewAdvice<'_>) -> Result<i64> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO advice (thread_id, kind, turn_number, goal_version, round_id, text, done_when, basis, seats, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![a.thread_id, a.kind, a.turn_number, a.goal_version, a.round_id, a.text, a.done_when, a.basis, seats_str(a.seats), a.created_ms],
+            "INSERT INTO advice (thread_id, kind, turn_number, goal_version, round_id, text, done_when, basis, seats, created_ms, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                a.thread_id,
+                a.kind,
+                a.turn_number,
+                a.goal_version,
+                a.round_id,
+                a.text,
+                a.done_when,
+                a.basis,
+                seats_str(a.seats),
+                a.created_ms,
+                if a.superseded { s::ADVICE_SUPERSEDED } else { s::ADVICE_NEW }
+            ],
         )?;
         let id = conn.last_insert_rowid();
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = ?1", [a.thread_id])?;
@@ -1074,6 +1289,18 @@ impl Store {
 
     pub fn advice(&self, id: i64) -> Result<Option<AdviceRow>> {
         Ok(self.conn().query_row(&format!("SELECT {ADVICE_COLUMNS} FROM advice WHERE id = ?1"), [id], advice_from_row).optional()?)
+    }
+
+    /// A later review retires the earlier conclusion for delivery. After a rollback
+    /// the earlier verdict can stand again, without making it new advice. The review of an
+    /// earlier turn can come in last: the later turn still counts.
+    pub fn last_conclusion(&self, thread_id: &str) -> Result<Option<AdviceRow>> {
+        let sql = format!(
+            "SELECT {ADVICE_COLUMNS} FROM advice a WHERE thread_id = ?1 AND kind = 'conclusion'
+             AND EXISTS (SELECT 1 FROM round r WHERE r.id = a.round_id AND r.detail_json ->> 'superseded' IS NOT 1)
+             ORDER BY goal_version DESC, turn_number DESC, id DESC LIMIT 1"
+        );
+        Ok(self.conn().query_row(&sql, [thread_id], advice_from_row).optional()?)
     }
 
     /// Advice of a thread that has not been superseded, oldest first.
@@ -1086,7 +1313,7 @@ impl Store {
 
     pub fn set_advice_state(&self, id: i64, state: &str, now_ms: i64) -> Result<()> {
         let conn = self.conn();
-        conn.execute("UPDATE advice SET state = ?2, delivered_ms = ?3 WHERE id = ?1", params![id, state, now_ms])?;
+        conn.execute("UPDATE advice SET state = ?2, delivered_ms = ?3 WHERE id = ?1 AND state != 'superseded'", params![id, state, now_ms])?;
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM advice WHERE id = ?1)", [id])?;
         Ok(())
     }
@@ -1137,7 +1364,10 @@ impl Store {
 
     pub fn set_decision(&self, id: i64, status: &str, chosen: Option<usize>, now_ms: i64) -> Result<()> {
         let conn = self.conn();
-        conn.execute("UPDATE decision SET status = ?2, chosen = ?3, decided_ms = ?4 WHERE id = ?1", params![id, status, chosen.map(|n| n as i64), now_ms])?;
+        conn.execute(
+            "UPDATE decision SET status = ?2, chosen = ?3, decided_ms = ?4 WHERE id = ?1 AND status != 'superseded'",
+            params![id, status, chosen.map(|n| n as i64), now_ms],
+        )?;
         conn.execute("UPDATE thread SET version = version + 1 WHERE thread_id = (SELECT thread_id FROM decision WHERE id = ?1)", [id])?;
         Ok(())
     }
@@ -1188,6 +1418,10 @@ impl Store {
             != 0)
     }
 
+    pub fn has_pending_notices(&self, thread_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM notice WHERE thread_id = ?1 AND shown_ms IS NULL)", [thread_id], |r| r.get(0))?)
+    }
+
     /// The queued lines that have not been shown, oldest first; they are marked as shown.
     pub fn take_notices(&self, thread_id: &str, now_ms: i64) -> Result<Vec<Notice>> {
         let conn = self.conn();
@@ -1213,10 +1447,10 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Take the oldest queued job of a thread and mark it running.
-    pub fn take_job(&self, thread_id: &str, now_ms: i64) -> Result<Option<JobRow>> {
-        let conn = self.conn();
-        let job = conn
+    /// The oldest queued job of a thread.
+    pub fn next_job(&self, thread_id: &str) -> Result<Option<JobRow>> {
+        Ok(self
+            .conn()
             .query_row(
                 "SELECT id, thread_id, kind, payload, status, created_ms FROM job WHERE thread_id = ?1 AND status = 'queued' ORDER BY id LIMIT 1",
                 [thread_id],
@@ -1231,9 +1465,14 @@ impl Store {
                     })
                 },
             )
-            .optional()?;
+            .optional()?)
+    }
+
+    /// Take the oldest queued job of a thread and mark it running.
+    pub fn take_job(&self, thread_id: &str, now_ms: i64) -> Result<Option<JobRow>> {
+        let job = self.next_job(thread_id)?;
         if let Some(job) = &job {
-            conn.execute("UPDATE job SET status = 'running', updated_ms = ?2 WHERE id = ?1", params![job.id, now_ms])?;
+            self.conn().execute("UPDATE job SET status = 'running', updated_ms = ?2 WHERE id = ?1", params![job.id, now_ms])?;
         }
         Ok(job)
     }
@@ -1255,6 +1494,15 @@ impl Store {
     /// Whether anything is waiting for the thread's worker.
     pub fn has_waiting_jobs(&self, thread_id: &str) -> Result<bool> {
         Ok(self.conn().query_row("SELECT EXISTS (SELECT 1 FROM job WHERE thread_id = ?1 AND status = 'queued')", [thread_id], |r| r.get::<_, i64>(0))? != 0)
+    }
+
+    /// Not counting one that is being worked on.
+    pub fn has_waiting_job(&self, thread_id: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM job WHERE thread_id = ?1 AND kind = ?2 AND status = 'queued')",
+            params![thread_id, kind],
+            |r| r.get::<_, i64>(0),
+        )? != 0)
     }
 
     pub fn has_queued_jobs(&self, thread_id: &str, kind: &str) -> Result<bool> {
@@ -1489,6 +1737,38 @@ mod tests {
         let live: Vec<i64> = store.live_advice("t1").unwrap().iter().map(|x| x.id).collect();
         assert_eq!(live, [a, c]);
         assert_eq!(store.advice(b).unwrap().unwrap().state, s::ADVICE_SUPERSEDED);
+    }
+
+    /// 0.5.0 retired nothing when a message was edited. Its leftovers about the old text look
+    /// just like advice that still holds, except that the turn began after they were written.
+    #[test]
+    fn taking_a_relay_back_leaves_what_0_5_0_kept_about_a_replaced_message() {
+        for replaced in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            store.touch_thread(&seed("t1", 1)).unwrap();
+            store.upsert_turn("t1", "first", 1, TurnStatus::Completed, Some(100), Some(110)).unwrap();
+            let started = if replaced { 400 } else { 200 };
+            store.upsert_turn("t1", "second", 2, TurnStatus::Completed, Some(started), Some(started + 10)).unwrap();
+            store.upsert_turn("t1", "third", 3, TurnStatus::Completed, Some(500), Some(510)).unwrap();
+            let advice = store
+                .add_advice(&NewAdvice {
+                    thread_id: "t1",
+                    kind: s::ADVICE_REWORK,
+                    turn_number: 2,
+                    goal_version: 1,
+                    text: "撤回索引",
+                    seats: &[1],
+                    created_ms: 250,
+                    ..Default::default()
+                })
+                .unwrap();
+            let relay = store.add_round("t1", s::ROUND_KIND_RELAY, "relay", 3, 1, "", 300).unwrap();
+            store.finish_round(relay, s::ROUND_DONE, "", &json!({ "advice_ids": [advice] }), 300).unwrap();
+            store.set_advice_state(advice, s::ADVICE_RELAYED, 300).unwrap();
+            store.drop_turns_except("t1", &["first", "second"]).unwrap();
+            let expected = if replaced { s::ADVICE_SUPERSEDED } else { s::ADVICE_NEW };
+            assert_eq!(store.advice(advice).unwrap().unwrap().state, expected, "replaced {replaced}");
+        }
     }
 
     #[test]

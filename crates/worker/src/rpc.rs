@@ -13,7 +13,7 @@ impl Handler for App {
     async fn handle(&self, request: Request) -> Result<Value, RpcError> {
         let params = &request.params;
         match request.method.as_str() {
-            "hook" => intake::hook(self, params),
+            "hook" => intake::hook(self, params).await,
             "gate_wait" => giveback::gate_wait(self, params).await,
             "health" => home::health(self, params).await,
             "panel.open" => open_panel(self, params),

@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::models;
 use crate::sync::Ctx;
-use collab_core::review::{DecisionDraft, DecisionOption, NextStep, Seat, Synthesis};
+use collab_core::review::{DecisionDraft, DecisionOption, NextStep, Seat};
 use collab_core::state::{GoalProposal, Verdict};
 use collab_core::text::{normalize, one_line, similarity, strip_unknown_urls, truncate_chars};
 use collab_core::util::now_ms;
@@ -11,6 +11,7 @@ use collab_storage::{NewAdvice, NewDecision, Notice, s};
 use collab_supervision::check::{Checked, SeatFailure};
 use collab_supervision::deliver::{self, Line};
 use collab_supervision::render;
+use collab_supervision::review::Published;
 
 /// Failures that mean a reviewer could not be reached, as opposed to one that answered badly.
 const UNREACHABLE: &[&str] = &[
@@ -112,9 +113,12 @@ pub(crate) fn direction_notice(app: &App, ctx: &Ctx, checked: &Checked, before: 
     tell(app, ctx.thread_id(), &format!("direction:{}", checked.turn), &deliver::notice_direction(&holders, checked.verdict, checked.reason()));
 }
 
-/// Replace the suggested next steps with new ones.
-pub(crate) fn next_steps(app: &App, ctx: &Ctx, turn: u32, round_id: Option<i64>, steps: &[(NextStep, Vec<Seat>)], source: &str) {
-    log_db("old advice could not be retired", app.store.supersede_advice(ctx.thread_id(), &[s::ADVICE_NEXT_STEP]));
+/// Replace the suggested next steps with new ones. `late`: a later turn has been looked at
+/// already. What was found about that one stays, and these are only kept in case it is discarded.
+pub(crate) fn next_steps(app: &App, ctx: &Ctx, turn: u32, round_id: Option<i64>, steps: &[(NextStep, Vec<Seat>)], source: &str, late: bool) {
+    if !late {
+        log_db("old advice could not be retired", app.store.supersede_advice(ctx.thread_id(), &[s::ADVICE_NEXT_STEP]));
+    }
     for (step, seats) in steps.iter().take(3) {
         let text = tidy(&step.text, source, 400);
         if text.is_empty() {
@@ -132,22 +136,27 @@ pub(crate) fn next_steps(app: &App, ctx: &Ctx, turn: u32, round_id: Option<i64>,
             basis: &basis,
             seats,
             created_ms: now_ms(),
+            superseded: late,
         };
         log_db("advice could not be saved", app.store.add_advice(&row));
     }
 }
 
-/// Replace the review's other results: things to redo, and its conclusion.
-pub(crate) fn review_results(app: &App, ctx: &Ctx, turn: u32, round_id: i64, seats: &[Seat], merged: &Synthesis, source: &str) {
+/// Replace the review's other results: things to redo, and its conclusion. `late` as above.
+pub(crate) fn review_results(app: &App, ctx: &Ctx, round_id: i64, published: &Published, source: &str, late: bool) {
+    let merged = &published.merged;
     let (rework, conclusion, verdict) = (&merged.rework, merged.conclusion.as_str(), merged.verdict);
-    log_db("old advice could not be retired", app.store.supersede_advice(ctx.thread_id(), &[s::ADVICE_REWORK, s::ADVICE_CONCLUSION]));
+    if !late {
+        log_db("old advice could not be retired", app.store.supersede_advice(ctx.thread_id(), &[s::ADVICE_REWORK, s::ADVICE_CONCLUSION]));
+    }
     let base = NewAdvice {
         thread_id: ctx.thread_id(),
-        turn_number: turn,
+        turn_number: published.turn,
         goal_version: ctx.thread.state.goal_version(),
         round_id: Some(round_id),
-        seats,
+        seats: &published.seats(),
         created_ms: now_ms(),
+        superseded: late,
         ..Default::default()
     };
     for item in rework.iter().take(6) {

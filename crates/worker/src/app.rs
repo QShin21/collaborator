@@ -70,6 +70,9 @@ pub struct App {
     shutdown: watch::Sender<bool>,
     me: Weak<App>,
     pub(crate) lanes: Mutex<Lanes>,
+    /// A submit can retire turns outside their lane. It must not split the id check
+    /// from the writes that publish a model result. Never held during a host or model call.
+    pub(crate) publication: Mutex<()>,
     /// When a panel last asked for each conversation (Unix ms). What the assistant is doing right
     /// now is only followed while somebody is looking.
     pub(crate) watched: Mutex<HashMap<String, i64>>,
@@ -104,6 +107,7 @@ impl App {
             shutdown,
             me: me.clone(),
             lanes: Mutex::new(Lanes::default()),
+            publication: Mutex::new(()),
             watched: Mutex::new(HashMap::new()),
             reserved: Mutex::new(Reserved::default()),
             providers: Mutex::new(HashMap::new()),
