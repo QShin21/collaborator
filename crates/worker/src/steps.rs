@@ -34,6 +34,7 @@ const FOLLOW_UP_TURNS: u32 = 12;
 const FOLLOW_UP_EVENTS: u32 = 120;
 /// The reusable part of a request is only marked for reuse while the conversation is moving.
 const CACHE_WARM_MS: i64 = 4 * 60 * 1000;
+const REVIEW_CHANGED: &str = "原消息已变更，请重新发起评审。";
 
 fn gateway<'a>(app: &'a App, ctx: &'a Ctx) -> Gateway<'a> {
     Gateway { app, settings: &ctx.settings, thread_id: &ctx.thread.thread_id }
@@ -55,6 +56,21 @@ fn material(app: &App, ctx: &Ctx, turn: u32, tier: Tier, facts_only: bool) -> Ma
 fn working(app: &App, ctx: &mut Ctx, on: Option<String>) {
     set_extra(app, ctx, |extra| extra.working_on = on);
     app.touch();
+}
+
+/// Calls are billed even when the user replaced the message. Close the old request
+/// without publishing its answer, failure notices or follow-up work.
+async fn current_round<'a>(app: &'a App, ctx: &mut Ctx, number: u32, round: i64) -> Option<std::sync::MutexGuard<'a, ()>> {
+    let guard = ctx.lock_current(app, number).await;
+    if guard.is_none() {
+        // Only a review that somebody asked for has to be asked for again.
+        let asked = matches!(app.store.round(round), Ok(Some(row)) if row.kind == s::ROUND_KIND_REVIEW && row.trigger == Trigger::Manual.as_str());
+        let summary = if asked { REVIEW_CHANGED } else { "原消息已变更。" };
+        let detail = json!({ "superseded": true });
+        log_db("a round could not be closed", app.store.finish_round(round, s::ROUND_FAILED, summary, &detail, now_ms()));
+        working(app, ctx, None);
+    }
+    guard
 }
 
 fn place<'a>(ctx: &'a Ctx, round_id: Option<i64>, turn: u32) -> Place<'a> {
@@ -199,6 +215,7 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
         plan::intake(&gateway(app, ctx), &ctx.seats, &material, &ctx.thread.state).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, None, number), &outcome.calls);
+    let Some(publication) = ctx.lock_current(app, number).await else { return };
     // Looked at, whatever came of it: the turn's check reads the same message again.
     set_extra(app, ctx, |extra| extra.intake_done_turn = Some(turn_id.clone()));
     publish::trouble(app, ctx, &outcome.failed, &[], limit);
@@ -220,7 +237,7 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
     // One set of plans per goal: a fast model that calls the next message a new task as well
     // does not get the strong models asked again for the task they have already planned.
     let version = ctx.thread.state.goal_version();
-    let planned = app.store.rounds(ctx.thread_id(), &[s::ROUND_KIND_PROPOSAL], None, 20).unwrap_or_default();
+    let planned = app.store.current_rounds(ctx.thread_id(), &[s::ROUND_KIND_PROPOSAL], 20).unwrap_or_default();
     if planned.iter().any(|round| round.goal_version == version && round.status != s::ROUND_FAILED) {
         return;
     }
@@ -233,11 +250,13 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
         return;
     };
     working(app, ctx, Some(format!("planning:{number}")));
+    drop(publication);
     let proposed = {
         let material = material(app, ctx, number, Tier::Strong, true);
         plan::propose(&gateway(app, ctx), &ctx.seats, &material, &ctx.thread.state, &intake).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), number), &proposed.calls);
+    let Some(_publication) = current_round(app, ctx, number, round).await else { return };
     let answered: Vec<Seat> = proposed.proposals.iter().map(|p| p.seat).collect();
     publish::trouble(app, ctx, &proposed.failed, &answered, limit);
     let (status, summary) = match (proposed.proposals.len(), proposed.failed.is_empty()) {
@@ -264,6 +283,12 @@ fn turn_signals(app: &App, ctx: &Ctx, number: u32) -> Signals {
 
 /// Ask the fast models about one finished turn and write down what they say.
 async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, Signals)> {
+    // Paused since this look began: nothing may be asked, and that is not a failed check. The look
+    // the pause set off passes the turn over, and it can be made up for afterwards.
+    ctx.refresh(app);
+    if ctx.thread.paused {
+        return None;
+    }
     let turn = ctx.turn(number)?;
     let (turn_id, fingerprint) = (turn.id.clone(), render::fingerprint(turn));
     let thread_id = ctx.thread_id().to_string();
@@ -300,6 +325,16 @@ async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, S
         check::run(&gateway(app, ctx), &ctx.seats, coverage, &situation).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, None, number), &outcome.calls);
+    let Some(_publication) = ctx.lock_current(app, number).await else {
+        working(app, ctx, None);
+        return None;
+    };
+    // Paused while the models were being asked, and nobody answered: the same as above.
+    ctx.refresh(app);
+    if ctx.thread.paused && outcome.answers.is_empty() {
+        working(app, ctx, None);
+        return None;
+    }
     let source = publish::source_of(ctx);
     let mut checked = check::merge(number, &outcome, &sent);
     publish::clean(&mut checked, &source);
@@ -336,7 +371,7 @@ async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, S
             .iter()
             .map(|step| (NextStep { text: step.text.clone(), done_when: step.done_when.clone(), basis: step.basis.clone() }, step.seats.clone()))
             .collect();
-        publish::next_steps(app, ctx, number, None, &steps, &source);
+        publish::next_steps(app, ctx, number, None, &steps, &source, false);
         for follow in &checked.decisions {
             let status = match follow.status {
                 FollowStatus::Followed => s::FOLLOW_FOLLOWED,
@@ -358,18 +393,18 @@ async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, S
 }
 
 fn recent_reviews(app: &App, thread_id: &str) -> Vec<RoundRow> {
-    app.store.rounds(thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], None, 12).unwrap_or_default()
+    app.store.current_rounds(thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], 12).unwrap_or_default()
 }
 
 /// The independent plans written for the current goal that the assistant's plan has not been
 /// set against yet.
 fn open_proposals(app: &App, ctx: &Ctx) -> Option<Vec<SeatProposal>> {
     let version = ctx.thread.state.goal_version();
-    let compared = app.store.rounds(ctx.thread_id(), &[s::ROUND_KIND_COMPARE], None, 20).unwrap_or_default();
+    let compared = app.store.current_rounds(ctx.thread_id(), &[s::ROUND_KIND_COMPARE], 20).unwrap_or_default();
     if compared.iter().any(|round| round.goal_version == version && round.status == s::ROUND_DONE) {
         return None;
     }
-    let rounds = app.store.rounds(ctx.thread_id(), &[s::ROUND_KIND_PROPOSAL], None, 20).unwrap_or_default();
+    let rounds = app.store.current_rounds(ctx.thread_id(), &[s::ROUND_KIND_PROPOSAL], 20).unwrap_or_default();
     let round = rounds.iter().find(|round| round.goal_version == version && matches!(round.status.as_str(), s::ROUND_DONE | s::ROUND_PARTIAL))?;
     let proposals: Vec<SeatProposal> = serde_json::from_value(round.detail.get("proposals")?.clone()).ok()?;
     (!proposals.is_empty()).then_some(proposals)
@@ -390,7 +425,7 @@ async fn follow_up(app: &App, ctx: &mut Ctx, number: u32, checked: &Checked, sig
         return;
     }
     let Some(trigger) = check::trigger(checked, signals, &pace) else { return };
-    if app.shutting_down() {
+    if app.shutting_down() || ctx.thread.paused {
         return;
     }
     if (trigger == Trigger::Plan || checked.turn_type == TurnType::PlanProposed)
@@ -422,6 +457,7 @@ async fn compare(app: &App, ctx: &mut Ctx, number: u32, proposals: &[SeatProposa
         plan::compare(&gateway(app, ctx), &ctx.seats, &material, &ctx.thread.state, proposals, &seed).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), number), &outcome.calls);
+    let Some(_publication) = current_round(app, ctx, number, round).await else { return false };
     publish::trouble(app, ctx, &outcome.failed, &[], limit);
     let done = match &outcome.compared {
         None => {
@@ -432,10 +468,7 @@ async fn compare(app: &App, ctx: &mut Ctx, number: u32, proposals: &[SeatProposa
         Some(compared) => {
             let summary = format!("对照各方的独立方案，看了 {} 个决策点", compared.points.len());
             let detail = json!({ "compared": compared, "proposals": proposals });
-            log_db("a round could not be closed", app.store.finish_round(round, s::ROUND_DONE, &summary, &detail, now_ms()));
-            log_db("the review turn could not be saved", app.store.set_last_review_turn(ctx.thread_id(), number));
-            ctx.refresh(app);
-            if ctx.thread.state.goal_version() == version {
+            if finish_review(app, ctx, round, s::ROUND_DONE, &summary, detail, number) && ctx.thread.state.goal_version() == version {
                 let source = publish::source_of(ctx);
                 publish::decisions(app, ctx, Some(round), number, &compared.decisions, &source);
             }
@@ -444,6 +477,22 @@ async fn compare(app: &App, ctx: &mut Ctx, number: u32, proposals: &[SeatProposa
     };
     working(app, ctx, None);
     done
+}
+
+/// Keep the record even when the user edited the message during the call. Only a
+/// current result can affect the next automatic review or publish advice.
+fn finish_review(app: &App, ctx: &mut Ctx, round: i64, status: &str, summary: &str, mut detail: Value, number: u32) -> bool {
+    let current = matches!(app.store.round(round), Ok(Some(row)) if !row.superseded() && row.turn_number == number);
+    if !current {
+        detail["superseded"] = json!(true);
+    }
+    let saved = log_db("a round could not be closed", app.store.finish_round(round, status, summary, &detail, now_ms())).is_some();
+    // 0.5.0 kept the number of a turn that had been rolled back since. No review could pass that.
+    if current && saved && (number > ctx.thread.last_review_turn || ctx.thread.last_review_turn > ctx.turn_count()) {
+        log_db("the review turn could not be saved", app.store.set_last_review_turn(ctx.thread_id(), number));
+    }
+    ctx.refresh(app);
+    current && saved
 }
 
 /// Write a finished review's results where the panel and the relay find them.
@@ -465,8 +514,15 @@ fn publish_review(app: &App, ctx: &Ctx, round: i64, published: &Published) {
             (step.clone(), if from.is_empty() { seats.clone() } else { from })
         })
         .collect();
-    publish::next_steps(app, ctx, published.turn, Some(round), &steps, &source);
-    publish::review_results(app, ctx, published.turn, round, &seats, merged, &source);
+    // A review asked for on an earlier reply can come in after a later turn has been looked at.
+    // What was found about that one stays, for as long as that turn does.
+    let version = ctx.thread.state.goal_version();
+    let checked = app.store.last_checked_turn(ctx.thread_id()).ok().flatten().filter(|row| row.goal_version >= version).map_or(0, |row| row.number);
+    let finished = |row: &RoundRow| matches!(row.status.as_str(), s::ROUND_DONE | s::ROUND_PARTIAL | s::ROUND_SYNTHESIS_FAILED);
+    let reviews = app.store.current_rounds(ctx.thread_id(), &[s::ROUND_KIND_REVIEW], 12).unwrap_or_default();
+    let reviewed = reviews.iter().filter(|row| row.goal_version >= version && finished(row)).map(|row| row.turn_number).max().unwrap_or(0);
+    publish::next_steps(app, ctx, published.turn, Some(round), &steps, &source, checked.max(reviewed) > published.turn);
+    publish::review_results(app, ctx, round, published, &source, reviewed > published.turn);
     let drafts: Vec<DecisionDraft> = merged.decisions.clone();
     publish::decisions(app, ctx, Some(round), published.turn, &drafts, &source);
 }
@@ -484,7 +540,13 @@ fn review_status(published: &Published) -> (&'static str, String) {
 async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, focus: &str, checked: Option<&Checked>, existing: Option<i64>) -> bool {
     let version = ctx.thread.state.goal_version();
     let round = match existing {
-        Some(round) => round,
+        Some(round) => {
+            if !matches!(app.store.start_queued_review(ctx.thread_id(), round, number, version), Ok(true)) {
+                close_failed(app, existing, REVIEW_CHANGED);
+                return false;
+            }
+            round
+        }
         None => match log_db(
             "a round could not be opened",
             app.store.add_round(ctx.thread_id(), s::ROUND_KIND_REVIEW, trigger.as_str(), number, version, focus, now_ms()),
@@ -515,6 +577,7 @@ async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, fo
         (review::run(&gateway(app, ctx), &ctx.seats, &request).await, material.first_turn)
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), number), &outcome.calls);
+    let Some(_publication) = current_round(app, ctx, number, round).await else { return false };
     let answered: Vec<Seat> = outcome.published.as_ref().map(|p| p.seats()).unwrap_or_default();
     publish::trouble(app, ctx, &outcome.failed, &answered, limit);
     let done = match &outcome.published {
@@ -526,10 +589,7 @@ async fn review_turn(app: &App, ctx: &mut Ctx, number: u32, trigger: Trigger, fo
         Some(published) => {
             let (status, summary) = review_status(published);
             let detail = json!({ "review": published, "seed": seed, "first_turn": first_turn });
-            log_db("a round could not be closed", app.store.finish_round(round, status, &summary, &detail, now_ms()));
-            log_db("the review turn could not be saved", app.store.set_last_review_turn(ctx.thread_id(), number));
-            ctx.refresh(app);
-            if ctx.thread.state.goal_version() == version {
+            if finish_review(app, ctx, round, status, &summary, detail, number) && ctx.thread.state.goal_version() == version {
                 publish_review(app, ctx, round, published);
             }
             true
@@ -553,6 +613,15 @@ fn close_failed(app: &App, round: Option<i64>, why: &str) {
     }
 }
 
+/// Whether the message a review was asked for on was gone by the time of the click, with no other
+/// in its place: taken back, or stopped by another hook. Asking again would not help then, and
+/// the click is about what is left.
+fn gone_before_the_click(app: &App, thread_id: &str, round: Option<i64>, turn_id: &Value) -> bool {
+    let unnumbered = round.and_then(|id| app.store.round(id).ok()?).is_some_and(|row| row.turn_number == 0);
+    let events = app.store.events(thread_id, 16).unwrap_or_default();
+    unnumbered && events.iter().rfind(|event| event.name == "UserPromptSubmit").is_some_and(|event| event.turn_id.as_deref() == turn_id.as_str())
+}
+
 /// Run one request from the panel. False when it could not be done.
 pub(crate) async fn requested(app: &App, ctx: Option<&mut Ctx>, job: &JobRow) -> bool {
     let round = job.payload.get("round_id").and_then(Value::as_i64);
@@ -566,7 +635,12 @@ pub(crate) async fn requested(app: &App, ctx: Option<&mut Ctx>, job: &JobRow) ->
     }
     match job.kind.as_str() {
         "convene" => {
-            let Some(number) = newest_sendable(ctx) else {
+            let about = job.payload["turn_id"].as_str().map(|id| ctx.snapshot.turn_number(id));
+            if about == Some(None) && !gone_before_the_click(app, ctx.thread_id(), round, &job.payload["turn_id"]) {
+                close_failed(app, round, REVIEW_CHANGED);
+                return false;
+            }
+            let Some(number) = about.flatten().filter(|number| *number >= ctx.send_from()).or_else(|| newest_sendable(ctx)) else {
                 close_failed(app, round, "这条对话还没有可以交给监督方的内容。");
                 return false;
             };
@@ -626,6 +700,7 @@ async fn answer(app: &App, ctx: &mut Ctx, round: Option<i64>, question: &str) ->
         ask::run(&gateway(app, ctx), &ctx.seats, &situation, question, &seed).await
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), number), &outcome.calls);
+    let Some(_publication) = current_round(app, ctx, number, round).await else { return false };
     let answered: Vec<Seat> = outcome.asked.as_ref().map(|a| a.answers.iter().map(|x| x.seat).collect()).unwrap_or_default();
     publish::trouble(app, ctx, &outcome.failed, &answered, limit);
     let done = match &outcome.asked {
@@ -653,7 +728,7 @@ async fn weigh_again(app: &App, ctx: &mut Ctx, round: i64) -> bool {
         return false;
     };
     let Ok(previous) = serde_json::from_value::<Published>(row.detail.get("review").cloned().unwrap_or(Value::Null)) else { return false };
-    if previous.status != Status::SideBySide || ctx.turn(previous.turn).is_none() || previous.turn < ctx.send_from() {
+    if row.superseded() || previous.status != Status::SideBySide || ctx.turn(previous.turn).is_none() || previous.turn < ctx.send_from() {
         return false;
     }
     if let Some(limit) = models::exhausted(app, &ctx.settings, ctx.thread_id(), 0.0) {
@@ -670,14 +745,14 @@ async fn weigh_again(app: &App, ctx: &mut Ctx, round: i64) -> bool {
         (review::resynthesize(&gateway(app, ctx), &previous, &material, &ctx.thread.state, &source, &seed).await, first_turn)
     };
     let limit = models::record(app, &ctx.settings, &place(ctx, Some(round), previous.turn), &outcome.calls);
+    let Some(_publication) = current_round(app, ctx, previous.turn, round).await else { return false };
     publish::trouble(app, ctx, &[], &previous.seats(), limit);
     let mut merged = false;
     if let Some(published) = outcome.published.as_ref().filter(|p| p.status == Status::Synthesized) {
         let (status, summary) = review_status(published);
         let detail = json!({ "review": published, "seed": seed, "first_turn": first_turn });
-        log_db("a round could not be closed", app.store.finish_round(round, status, &summary, &detail, now_ms()));
-        ctx.refresh(app);
-        if ctx.thread.state.goal_version() == version && row.goal_version == version {
+        if finish_review(app, ctx, round, status, &summary, detail, previous.turn) && ctx.thread.state.goal_version() == version && row.goal_version == version
+        {
             publish_review(app, ctx, round, published);
         }
         merged = true;

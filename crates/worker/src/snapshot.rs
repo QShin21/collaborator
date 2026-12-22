@@ -131,8 +131,8 @@ fn trail_point(row: &TurnRow, review: Option<(Verdict, &str)>, standing: Option<
         }
         _ => return None,
     };
-    // A check against a newer goal can overrule a review. When the verdicts agree,
-    // keep the review's explanation even if its advice has already been retired.
+    // A round may be stored before its conclusion is published. When the verdicts
+    // agree, keep the review's explanation even if its advice has already been retired.
     let (verdict, reason, reviewed) = match standing {
         Some(st) if st.turn == turn && (Some(st.verdict) != verdict || (!reviewed && st.round_id.is_some())) => {
             (Some(st.verdict), st.reason.as_str(), st.round_id.is_some())
@@ -150,21 +150,19 @@ fn trail(turns: &[TurnRow], rounds: &[RoundRow], standing: Option<&Standing>) ->
         if round.kind != s::ROUND_KIND_REVIEW || !matches!(round.status.as_str(), s::ROUND_DONE | s::ROUND_PARTIAL) {
             continue;
         }
+        // Use the last edit of this number without another database read.
+        let Ok(index) = turns.binary_search_by_key(&round.turn_number, |row| row.number) else { continue };
+        if !round.applies_to(&turns[index]) {
+            continue;
+        }
         let merged = &round.detail["review"]["merged"];
         if let Ok(verdict) = Verdict::deserialize(&merged["verdict"]) {
             reviews.entry(round.turn_number).or_insert((verdict, merged["conclusion"].as_str().unwrap_or_default()));
         }
     }
 
-    // An edit replaces the old row even when the new one has no result. Count only the
-    // turns that make it onto the trail, so a run of skipped turns cannot push them out.
-    let mut points: Vec<_> = turns
-        .chunk_by(|a, b| a.number == b.number)
-        .rev()
-        .filter_map(|edits| edits.last())
-        .filter_map(|row| trail_point(row, reviews.get(&row.number).copied(), standing))
-        .take(TRAIL_SHOWN)
-        .collect();
+    // Count only the turns that make it onto the trail, so a run of skipped turns cannot push them out.
+    let mut points: Vec<_> = turns.iter().rev().filter_map(|row| trail_point(row, reviews.get(&row.number).copied(), standing)).take(TRAIL_SHOWN).collect();
     points.reverse();
     points
 }
@@ -258,7 +256,7 @@ fn direction(thread: &ThreadRow, names: &[(Seat, String)], check: Option<&(Check
     let review = rounds
         .iter()
         .take(6)
-        .find(|round| round.turn_number == checked.turn)
+        .find(|round| round.turn_number == checked.turn && round.goal_version >= *goal_version)
         .map(|round| json!({ "round_id": round.id, "status": round.status, "kind": round.kind }));
     json!({
         "turn": checked.turn,
@@ -328,7 +326,7 @@ fn advice(app: &App, thread: &ThreadRow, names: &[(Seat, String)], rows: &[Advic
 /// The independent plans and their comparison with the assistant's, for the current goal.
 fn plans(app: &App, thread: &ThreadRow) -> Result<Value> {
     let version = thread.state.goal_version();
-    let rounds = app.store.rounds(&thread.thread_id, &[s::ROUND_KIND_PROPOSAL, s::ROUND_KIND_COMPARE], None, 12)?;
+    let rounds = app.store.current_rounds(&thread.thread_id, &[s::ROUND_KIND_PROPOSAL, s::ROUND_KIND_COMPARE], 12)?;
     let of_goal = |kind: &str| rounds.iter().find(|round| round.kind == kind && round.goal_version == version);
     let (proposal, compare) = (of_goal(s::ROUND_KIND_PROPOSAL), of_goal(s::ROUND_KIND_COMPARE));
     let state = match (proposal, compare) {
@@ -429,11 +427,20 @@ pub fn build(app: &App, thread_id: &str) -> Result<Value> {
         }));
     };
     let scope = stored_scope(&settings, &thread);
-    let turns = app.store.turns(thread_id)?;
-    let rounds = app.store.rounds(thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], None, RECORDS_SHOWN)?;
+    // Status, failures and the trail must all see only the last edit, even before
+    // reconciliation removes the older rows.
+    let mut turns = app.store.turns(thread_id)?;
+    turns.dedup_by(|new, old| {
+        if new.number != old.number {
+            return false;
+        }
+        std::mem::swap(new, old);
+        true
+    });
+    let rounds = app.store.current_rounds(thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE], RECORDS_SHOWN)?;
     let rows = app.store.live_advice(thread_id)?;
     let check = giveback::last_check(app, thread_id);
-    let standing = giveback::standing(app, thread_id, &rows);
+    let standing = giveback::standing(app, thread_id);
     Ok(json!({
         "version": thread.version,
         "now_ms": now_ms(),

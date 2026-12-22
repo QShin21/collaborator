@@ -122,6 +122,7 @@ impl HistorySource for HostHistory {
 pub struct ScriptedHistory {
     pub threads: Mutex<HashMap<String, Result<ThreadSnapshot, HistoryFailure>>>,
     pub reads: std::sync::atomic::AtomicUsize,
+    pub hold_next: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
 }
 
 #[cfg(test)]
@@ -140,6 +141,10 @@ impl HistorySource for std::sync::Arc<ScriptedHistory> {
     fn read<'a>(&'a self, thread: &'a ThreadRow, _host: &'a HostFacts) -> BoxFuture<'a, Result<ThreadSnapshot, HistoryFailure>> {
         Box::pin(async move {
             self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let hold = lock(&self.hold_next).take();
+            if let Some(release) = hold {
+                release.notified().await;
+            }
             lock(&self.threads).get(&thread.thread_id).cloned().unwrap_or_else(|| Err(HistoryFailure::new("thread_not_found", "no such scripted thread")))
         })
     }

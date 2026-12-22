@@ -156,7 +156,7 @@ impl Conversation {
         if event == Lagging {
             let reads = bench.history.reads.load(Ordering::Relaxed);
             let sent = bench.sent();
-            bench.hook_only(id, stop);
+            bench.hook_only(id, stop).await;
             tokio::time::timeout(Duration::from_secs(1), async {
                 while bench.history.reads.load(Ordering::Relaxed) == reads {
                     tokio::task::yield_now().await;
@@ -184,17 +184,17 @@ impl Conversation {
                 assert!(store.quick_calls_for_turn(id, number).unwrap().is_empty());
             } else if event == LateReview {
                 *lock(&delay.hold) = Some(Kind::Review);
-                bench.hook_only(id, stop);
+                bench.hook_only(id, stop).await;
                 delay.wait().await;
                 let snap = bench.snapshot(id);
                 let review = &snap["reviews"]["items"][0];
                 assert_eq!(review["status"], "running");
                 assert_eq!(review["turn"], number);
                 self.configure(bench, Ordinary, seats);
-                bench.hook_only(id, self.begin(bench, Ordinary));
+                bench.hook_only(id, self.begin(bench, Ordinary)).await;
                 let later = self.end();
                 self.publish(bench);
-                bench.hook_only(id, later);
+                bench.hook_only(id, later).await;
                 delay.release.notify_one();
                 bench.app.settle().await;
                 let row = store.round(review["id"].as_i64().unwrap()).unwrap().unwrap();

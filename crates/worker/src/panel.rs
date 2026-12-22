@@ -69,7 +69,7 @@ fn not_now(app: &App, thread: &ThreadRow) -> Result<(), RpcError> {
 }
 
 fn busy(app: &App, thread_id: &str, kinds: &[&str]) -> Result<bool, RpcError> {
-    Ok(app.store.rounds(thread_id, kinds, None, 5).map_err(db)?.iter().any(|round| round.status == s::ROUND_RUNNING))
+    Ok(app.store.current_rounds(thread_id, kinds, 5).map_err(db)?.iter().any(|round| round.status == s::ROUND_RUNNING))
 }
 
 // ---- decisions -----------------------------------------------------------------------------
@@ -192,7 +192,8 @@ pub(crate) fn deliver(app: &App, params: &Value) -> Result<Value, RpcError> {
 // ---- the goal ------------------------------------------------------------------------------
 
 fn queue_recheck(app: &App, thread_id: &str) -> Result<(), RpcError> {
-    if !app.store.has_queued_jobs(thread_id, "recheck").map_err(db)? {
+    // One that is running already may have started from the goal before this one.
+    if !app.store.has_waiting_job(thread_id, "recheck").map_err(db)? {
         app.store.add_job(thread_id, "recheck", &json!({}), now_ms()).map_err(db)?;
     }
     app.kick(thread_id);
@@ -264,9 +265,13 @@ pub(crate) fn convene(app: &App, params: &Value) -> Result<Value, RpcError> {
         }
         "resynthesize" => {
             let round = args(params).get("round_id").and_then(Value::as_i64).ok_or_else(|| RpcError::bad_params("缺少要重新综合的评审"))?;
-            let known = app.store.round(round).map_err(db)?.is_some_and(|r| r.thread_id == thread_id && r.status == s::ROUND_SYNTHESIS_FAILED);
-            if !known {
-                return Err(RpcError::not_found("这次评审不需要重新综合。"));
+            match app.store.round(round).map_err(db)? {
+                Some(r) if r.thread_id == thread_id && r.status == s::ROUND_SYNTHESIS_FAILED => {
+                    if r.superseded() {
+                        return Err(RpcError::not_found("原消息已变更，这次评审不再算数。"));
+                    }
+                }
+                _ => return Err(RpcError::not_found("这次评审不需要重新综合。")),
             }
             if !app.store.has_queued_jobs(thread_id, "resynthesize").map_err(db)? {
                 app.store.add_job(thread_id, "resynthesize", &json!({ "round_id": round }), now).map_err(db)?;
@@ -279,11 +284,25 @@ pub(crate) fn convene(app: &App, params: &Value) -> Result<Value, RpcError> {
             if busy(app, thread_id, &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE])? {
                 return Err(RpcError::new("busy", "已经有一次评审在进行。"));
             }
-            let round = app
-                .store
-                .add_round(thread_id, s::ROUND_KIND_REVIEW, Trigger::Manual.as_str(), thread.turns_seen, thread.state.goal_version(), &focus, now)
-                .map_err(db)?;
-            app.store.add_job(thread_id, "convene", &json!({ "round_id": round, "focus": focus }), now).map_err(db)?;
+            // The click is about the newest message, also when another one is sent before the
+            // request is taken up. A click can beat the background cleanup: until this message has
+            // a number, the round stays outside the discarded tail. The host runs /compact as a
+            // turn of its own that never gets a number, so it does not say which message is newest.
+            let events = app.store.events(thread_id, 16).map_err(db)?;
+            let latest = events.into_iter().rev().find(|event| event.turn_id.is_some() && event.name != "PostCompact").and_then(|event| event.turn_id);
+            let row = latest.as_deref().map(|id| app.store.turn(thread_id, id)).transpose().map_err(db)?.flatten();
+            let (turn, about) = match (latest, row) {
+                (Some(id), None) => (0, Some(id)),
+                // It can have got its number since the thread's row was read.
+                (_, row) => {
+                    let newest = row.map_or(0, |row| row.number).max(thread.turns_seen);
+                    (newest, app.store.turn_by_number(thread_id, newest).map_err(db)?.map(|row| row.turn_id))
+                }
+            };
+            let round =
+                app.store.add_round(thread_id, s::ROUND_KIND_REVIEW, Trigger::Manual.as_str(), turn, thread.state.goal_version(), &focus, now).map_err(db)?;
+            let request = json!({ "round_id": round, "focus": focus, "turn_id": about });
+            app.store.add_job(thread_id, "convene", &request, now).map_err(db)?;
             app.kick(thread_id);
             done(app, thread_id, json!({ "round_id": round, "message": "评审已开始。你可以继续聊天，结果会显示在这里。" }))
         }
@@ -370,7 +389,7 @@ pub(crate) fn trigger_label(round: &RoundRow) -> String {
 }
 
 pub(crate) fn round_line(round: &RoundRow) -> Value {
-    json!({
+    let mut line = json!({
         "id": round.id,
         "kind": round.kind,
         "trigger": round.trigger,
@@ -382,7 +401,11 @@ pub(crate) fn round_line(round: &RoundRow) -> Value {
         "question": round.question,
         "created_ms": round.created_ms,
         "finished_ms": round.finished_ms,
-    })
+    });
+    if round.superseded() {
+        line["superseded"] = json!(true);
+    }
+    line
 }
 
 pub(crate) const RECORD_KINDS: &[&str] = &[s::ROUND_KIND_REVIEW, s::ROUND_KIND_COMPARE, s::ROUND_KIND_RELAY, s::ROUND_KIND_GATE];

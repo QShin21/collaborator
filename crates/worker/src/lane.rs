@@ -58,7 +58,7 @@ impl App {
     /// A panel is looking at a conversation whose turn is still running. The host fires no hook
     /// while a turn runs, so nothing else would bring the conversation back into view.
     pub(crate) fn follow_running(&self, thread_id: &str) {
-        if lock(&self.lanes).running.contains(thread_id) {
+        if self.busy_with(thread_id) {
             return;
         }
         if matches!(self.store.thread(thread_id), Ok(Some(thread)) if thread.extra.active_turn.is_some()) {
@@ -70,7 +70,11 @@ impl App {
         lock(&self.watched).get(thread_id).is_some_and(|at| now_ms() - *at < WATCHED_FOR_MS)
     }
 
-    fn asked_again(&self, thread_id: &str) -> bool {
+    pub(crate) fn busy_with(&self, thread_id: &str) -> bool {
+        lock(&self.lanes).running.contains(thread_id)
+    }
+
+    pub(crate) fn asked_again(&self, thread_id: &str) -> bool {
         lock(&self.lanes).again.contains(thread_id)
     }
 
@@ -168,6 +172,22 @@ async fn look(app: &App, thread_id: &str, last_try: bool) -> Next {
     // Requests from the panel are answered even when nothing may be done about them, so that
     // the panel does not wait forever.
     loop {
+        // A click after an edit belongs to the next look. Only defer on a fresh
+        // kick: a database error alone must never keep restarting the lane.
+        if app.asked_again(thread_id)
+            && let Some(ctx) = ctx.as_deref_mut()
+        {
+            ctx.refresh(app);
+            let Ok(Some(job)) = app.store.next_job(thread_id) else { break };
+            // A request that names its message is done as soon as this snapshot has it. Put off
+            // until after the next turn, it would take the place of what was found about that one.
+            // Any other request needs the newest message, and all of them need its answer.
+            let about = job.payload["turn_id"].as_str().map(str::to_string);
+            let about = about.or_else(|| app.store.events(thread_id, 1).ok()?.pop()?.turn_id);
+            if ctx.outdated() || about.is_some_and(|id| ctx.snapshot.turn_number(&id).is_none()) || ctx.lock_current(app, ctx.turn_count()).await.is_none() {
+                break;
+            }
+        }
         let job = match app.store.take_job(thread_id, now_ms()) {
             Ok(Some(job)) => job,
             Ok(None) => break,

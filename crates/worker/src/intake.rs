@@ -1,23 +1,23 @@
 //! Taking in hook events.
 //!
-//! An event is written down first and answered at once. Everything slow (reading the history,
-//! asking the reviewers) happens afterwards, driven by what was written down, so a lost or
-//! repeated event never changes the outcome.
+//! An event is written down first. Only feedback on a new prompt needs to verify the history
+//! before answering. The thread's own task asks the reviewers afterwards.
 
-use crate::app::{App, db};
+use crate::app::{App, db, lock};
 use crate::giveback;
+use crate::sync::{Scope, stored_scope};
 use collab_core::event::{HookEnvelope, HookEvent, HookOutput};
 use collab_core::settings::Settings;
 use collab_core::text::truncate_chars;
 use collab_ipc::RpcError;
-use collab_storage::{Notice, ThreadRow, ThreadSeed};
+use collab_storage::{Notice, ThreadMeta, ThreadRow, ThreadSeed};
 use serde_json::{Value, json};
 
 /// The longest piece of hook text kept with an event. The full text stays in the host's history.
 const MAX_EVENT_TEXT: usize = 32_000;
 
 /// The `hook` method of the local protocol.
-pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
+pub async fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
     let envelope: HookEnvelope =
         serde_json::from_value(params.get("envelope").cloned().unwrap_or(Value::Null)).map_err(|e| RpcError::bad_params(format!("事件格式不对：{e}")))?;
     if let Some(host) = params.get("host") {
@@ -28,7 +28,7 @@ pub fn hook(app: &App, params: &Value) -> Result<Value, RpcError> {
     }
     let settings = app.store.settings().map_err(db)?;
     let thread = record(app, &settings, &envelope)?;
-    let answer = answer(app, &settings, &envelope, &thread)?;
+    let answer = answer(app, &settings, &envelope, &thread).await?;
     // Everything slow is done by the thread's own task, from what was just written down.
     app.kick(&envelope.thread_id);
     app.touch();
@@ -135,14 +135,88 @@ fn detail(event: &HookEvent, keep_text: bool) -> Value {
     }
 }
 
+/// Only a history that includes this submit can prove that older messages are gone.
+/// A slow or lagging reader must leave the usual relay intact.
+async fn reconcile_submit(app: &App, thread: &ThreadRow, turn_id: &str) -> Option<u32> {
+    let history = app.history.read(thread, &app.host()).await.ok()?;
+    let number = history.turn_number(turn_id)?;
+    let keep: Vec<_> = history.turns.iter().map(|turn| turn.id.as_str()).collect();
+    let _publishing = lock(&app.publication);
+    // The next message may have come in during a slow read that does not have it yet.
+    let events = app.store.events(&thread.thread_id, 16).ok()?;
+    if events.iter().rfind(|event| event.name == "UserPromptSubmit")?.turn_id.as_deref() != Some(turn_id) {
+        return None;
+    }
+    // The lane may have caught up while this read was in flight.
+    if let Ok(Some(row)) = app.store.turn(&thread.thread_id, turn_id) {
+        return Some(row.number);
+    }
+    match app.store.drop_turns_except(&thread.thread_id, &keep) {
+        Ok(0) => {}
+        Ok(_) => {
+            // The lane will record the new turn. Until then the old tail must not make
+            // advice on the retained turns look too old to relay. Never zero, though: that
+            // would tell the panel that the conversation has not begun.
+            let meta = ThreadMeta { origin: thread.origin, turns_seen: Some((number - 1).max(1)), ..Default::default() };
+            if let Err(e) = app.store.set_thread_meta(&thread.thread_id, &meta) {
+                collab_platform::error!("thread facts could not be saved: {e}");
+            }
+        }
+        Err(e) => collab_platform::error!("turn records could not be tidied: {e}"),
+    }
+    Some(number)
+}
+
 /// What the host is told in return. Lines for the chat are only given on the two events where
 /// the user is looking at the conversation: sending a message and the end of a turn.
-fn answer(app: &App, settings: &Settings, envelope: &HookEnvelope, thread: &ThreadRow) -> Result<Value, RpcError> {
+async fn answer(app: &App, settings: &Settings, envelope: &HookEnvelope, thread: &ThreadRow) -> Result<Value, RpcError> {
     let mut output = HookOutput::default();
     match &envelope.event {
-        HookEvent::UserPromptSubmit { prompt, .. } => {
-            giveback::settle_drafts(app, &thread.thread_id, prompt, envelope.received_at_ms);
-            output.additional_context = giveback::relay(app, settings, thread, envelope.received_at_ms);
+        HookEvent::UserPromptSubmit { prompt, turn_id } => {
+            let id = &thread.thread_id;
+            giveback::settle_drafts(app, id, prompt, envelope.received_at_ms);
+            // SessionStart can have reconciled this turn already. A follow-up in a
+            // running turn also uses its existing number.
+            let mut number = app.store.turn(id, turn_id).map_err(db)?.map(|row| row.number);
+            let before = |number: Option<u32>, thread: &ThreadRow| number.map_or(thread.turns_seen, |n| n - 1);
+            // A rewrite of the last relay's message can make its attachments due again.
+            let waiting = app.store.has_pending_notices(id).map_err(db)?
+                || giveback::pending_relay(app, settings, thread, before(number, thread)).is_some()
+                || match thread.extra.last_relay_round {
+                    Some(round) if settings.auto_relay => app.store.round(round).map_err(db)?.is_some_and(|r| r.turn_number >= thread.turns_seen),
+                    _ => false,
+                };
+            if number.is_none() && thread.turns_seen > 0 && matches!(stored_scope(settings, thread), Scope::Ready | Scope::Paused) {
+                if waiting {
+                    // The user is waiting too: stay well within the four-second hook deadline.
+                    let read = reconcile_submit(app, thread, turn_id);
+                    number = tokio::time::timeout(std::time::Duration::from_millis(500), read).await.ok().flatten();
+                }
+                if number.is_none()
+                    && app.busy_with(id)
+                    && let Some(app) = app.shared()
+                {
+                    let (thread, turn_id) = (thread.clone(), turn_id.clone());
+                    tokio::spawn(async move {
+                        reconcile_submit(&app, &thread, &turn_id).await;
+                        app.touch();
+                    });
+                }
+            }
+            if !waiting {
+                return Ok(json!({ "output": output }));
+            }
+            let _publishing = lock(&app.publication);
+            let settings = app.store.settings().map_err(db)?;
+            if number.is_none() {
+                number = app.store.turn(id, turn_id).map_err(db)?.map(|row| row.number);
+            }
+            if let Some(thread) = app.store.thread(id).map_err(db)?
+                && let Some(pending) = giveback::pending_relay(app, &settings, &thread, before(number, &thread))
+            {
+                let turn = number.unwrap_or(thread.turns_seen + 1);
+                output.additional_context = Some(giveback::relay(app, &settings, &thread, turn_id, turn, pending, envelope.received_at_ms));
+            }
         }
         HookEvent::Stop { turn_id, stop_hook_active, .. }
             if giveback::gate_wanted(app, settings, thread, turn_id, *stop_hook_active, envelope.received_at_ms) =>
@@ -200,8 +274,8 @@ mod tests {
             model: Some("gpt-x".into()),
             transcript_path: Some("/h/s.jsonl".into()),
         };
-        assert_eq!(hook(&app, &params("th-1", 100, start)).unwrap(), json!({ "output": {} }));
-        hook(&app, &params("th-1", 200, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "把导入改成断点续传".into() })).unwrap();
+        assert_eq!(hook(&app, &params("th-1", 100, start)).await.unwrap(), json!({ "output": {} }));
+        hook(&app, &params("th-1", 200, HookEvent::UserPromptSubmit { turn_id: "turn-1".into(), prompt: "把导入改成断点续传".into() })).await.unwrap();
         let thread = app.store.thread("th-1").unwrap().unwrap();
         assert_eq!(thread.cwd.as_deref(), Some("/work/app"));
         assert_eq!(thread.codex_home.as_deref(), Some("/home/u/.codex"));
@@ -209,6 +283,7 @@ mod tests {
         assert_eq!((thread.extra.active_turn.as_deref(), thread.extra.active_since_ms), (Some("turn-1"), Some(200)));
         assert_eq!(thread.send_from_turn, None, "nothing may be sent for a thread until consent decides");
         hook(&app, &params("th-1", 300, HookEvent::Stop { turn_id: "turn-1".into(), last_assistant_message: Some("好了".into()), stop_hook_active: false }))
+            .await
             .unwrap();
         let thread = app.store.thread("th-1").unwrap().unwrap();
         assert_eq!(thread.extra.active_turn, None);
@@ -226,8 +301,8 @@ mod tests {
         let notice = Notice::new("Collaborator：有 1 件事需要你决定。详情见 Collaborator 面板。", "有 1 件事需要你决定");
         app.store.add_notice("th-1", "decision:1", &notice, 1).unwrap();
         // The second turn's events arrived directly; the first turn's were still in the queue.
-        hook(&app, &params("th-1", 500, HookEvent::Interrupt { turn_id: "turn-2".into() })).unwrap();
-        hook(&app, &params("th-1", 600, HookEvent::UserPromptSubmit { turn_id: "turn-3".into(), prompt: "接着做".into() })).unwrap();
+        hook(&app, &params("th-1", 500, HookEvent::Interrupt { turn_id: "turn-2".into() })).await.unwrap();
+        hook(&app, &params("th-1", 600, HookEvent::UserPromptSubmit { turn_id: "turn-3".into(), prompt: "接着做".into() })).await.unwrap();
         let shown = app.store.has_notice("th-1", "decision:1").unwrap();
         let queued =
             |at, event| HookEnvelope { thread_id: "th-1".into(), session_id: None, received_at_ms: at, delivery: Delivery::Queue, agent_id: None, event };
@@ -244,7 +319,7 @@ mod tests {
     #[tokio::test]
     async fn events_of_sub_agents_are_not_collected() {
         let (app, _tmp) = app();
-        hook(&app, &params("parent", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "分头去查".into() })).unwrap();
+        hook(&app, &params("parent", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "分头去查".into() })).await.unwrap();
         // Over the MCP hook the sub-agent has its own thread id but its parent's session id.
         let mut by_session = HookEnvelope {
             thread_id: "child".into(),
@@ -254,7 +329,7 @@ mod tests {
             agent_id: None,
             event: HookEvent::UserPromptSubmit { turn_id: "c1".into(), prompt: "子任务".into() },
         };
-        assert_eq!(hook(&app, &json!({ "envelope": by_session })).unwrap(), json!({ "output": {} }));
+        assert_eq!(hook(&app, &json!({ "envelope": by_session })).await.unwrap(), json!({ "output": {} }));
         // Over the command hook the host names the agent.
         by_session.session_id = None;
         by_session.agent_id = Some("child".into());
@@ -269,9 +344,9 @@ mod tests {
     #[tokio::test]
     async fn two_threads_never_share_rows() {
         let (app, _tmp) = app();
-        hook(&app, &params("th-a", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "甲".into() })).unwrap();
-        hook(&app, &params("th-b", 2, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "乙".into() })).unwrap();
-        hook(&app, &params("th-a", 3, HookEvent::Stop { turn_id: "t1".into(), last_assistant_message: None, stop_hook_active: false })).unwrap();
+        hook(&app, &params("th-a", 1, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "甲".into() })).await.unwrap();
+        hook(&app, &params("th-b", 2, HookEvent::UserPromptSubmit { turn_id: "t1".into(), prompt: "乙".into() })).await.unwrap();
+        hook(&app, &params("th-a", 3, HookEvent::Stop { turn_id: "t1".into(), last_assistant_message: None, stop_hook_active: false })).await.unwrap();
         assert_eq!(app.store.event_count("th-a").unwrap(), 2);
         assert_eq!(app.store.event_count("th-b").unwrap(), 1);
         assert_eq!(app.store.events("th-b", 5).unwrap()[0].detail["prompt"], "乙");
@@ -283,11 +358,12 @@ mod tests {
         let (app, _tmp) = app();
         let notice = Notice::new("Collaborator：Claude 认为方向可能偏离：优化查询不在目标里。详情见 Collaborator 面板。", "方向可能偏离");
         app.store.add_notice("th-1", "direction:3", &notice, 1).unwrap();
-        let quiet = hook(&app, &params("th-1", 2, HookEvent::Interrupt { turn_id: "t".into() })).unwrap();
+        let quiet = hook(&app, &params("th-1", 2, HookEvent::Interrupt { turn_id: "t".into() })).await.unwrap();
         assert_eq!(quiet, json!({ "output": {} }));
-        let shown = hook(&app, &params("th-1", 3, HookEvent::Stop { turn_id: "t".into(), last_assistant_message: None, stop_hook_active: false })).unwrap();
+        let shown =
+            hook(&app, &params("th-1", 3, HookEvent::Stop { turn_id: "t".into(), last_assistant_message: None, stop_hook_active: false })).await.unwrap();
         assert!(shown["output"]["system_message"].as_str().unwrap().contains("方向可能偏离"));
-        let again = hook(&app, &params("th-1", 4, HookEvent::UserPromptSubmit { turn_id: "t2".into(), prompt: "继续".into() })).unwrap();
+        let again = hook(&app, &params("th-1", 4, HookEvent::UserPromptSubmit { turn_id: "t2".into(), prompt: "继续".into() })).await.unwrap();
         assert_eq!(again, json!({ "output": {} }));
     }
 
@@ -303,7 +379,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_event_is_refused() {
         let (app, _tmp) = app();
-        let err = hook(&app, &json!({ "envelope": { "thread_id": "x" } })).unwrap_err();
+        let err = hook(&app, &json!({ "envelope": { "thread_id": "x" } })).await.unwrap_err();
         assert_eq!(err.code, "bad_params");
     }
 }

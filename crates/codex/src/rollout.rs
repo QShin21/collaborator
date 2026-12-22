@@ -58,33 +58,53 @@ impl History {
             ..Default::default()
         };
 
-        if limit.is_some() {
-            ordinal(&header)?;
-        }
-        if let (Some(parent), Some(end)) = (&snapshot.forked_from, meta["forked_from_ordinal_exclusive"].as_u64()) {
+        // A fork keeps its original parent even after edits. The base identifies the
+        // actual preceding segment, which may belong to either side of the fork.
+        let base = &meta["history_base"];
+        let prefix = if base.is_null() {
+            snapshot.forked_from.as_deref().zip(meta["forked_from_ordinal_exclusive"].as_u64())
+        } else {
+            let id = base["thread_id"].as_str().filter(|id| !id.is_empty());
+            let end = base["end_ordinal_exclusive"].as_u64();
+            Some(id.zip(end).ok_or_else(|| HistoryError::Incomplete("invalid history base".into()))?)
+        };
+        if let Some((parent, end)) = prefix {
             let path = find_parent(path, parent)?;
             // Ordinals continue across files. An earlier cut can fall in an ancestor's prefix.
-            let upstream = self.read_file(&path, Some(limit.map_or(end, |n| n.min(end))), depth + 1)?;
-            if upstream.thread_id != *parent {
+            let upstream = self.read_file(&path, Some(limit.map_or(end, |n| n.min(end))), depth + 1).map_err(|error| match error {
+                HistoryError::Incomplete(_) => error,
+                _ => HistoryError::Incomplete(format!("cannot read upstream {parent}: {error}")),
+            })?;
+            let same_thread = !base.is_null() && upstream.thread_id == snapshot.thread_id;
+            if !same_thread && snapshot.forked_from.as_ref() != Some(&upstream.thread_id) {
                 return Err(HistoryError::Incomplete("upstream thread id mismatch".into()));
             }
         }
 
         let initial_turns = self.turns.len();
         let mut has_responses = false;
+        // An incomplete inherited prefix would make the worker retire valid turns.
+        let mut next = if limit.is_some() { ordinal(&header)?.saturating_add(1) } else { 0 };
         for line in lines {
+            if limit.is_some_and(|end| next >= end) {
+                break;
+            }
             let bytes = line.map_err(io_error)?;
             let Ok(record) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            if let Some(end) = limit
-                && ordinal(&record)? >= end
-            {
-                break;
+            if limit.is_some() {
+                if ordinal(&record)? != next {
+                    return Err(HistoryError::Incomplete("gap in upstream history".into()));
+                }
+                next += 1;
             }
             match record["type"].as_str() {
                 Some("event_msg") => self.event(&record["payload"])?,
                 Some("response_item") => has_responses = true,
                 _ => {}
             }
+        }
+        if limit.is_some_and(|end| next < end) {
+            return Err(HistoryError::Incomplete("truncated upstream history".into()));
         }
         if has_responses && self.turns.len() == initial_turns {
             return Err(HistoryError::Unsupported("response stream without task_started events".into()));
@@ -137,19 +157,20 @@ fn ordinal(record: &Value) -> Result<u64, HistoryError> {
 fn find_parent(path: &Path, id: &str) -> Result<PathBuf, HistoryError> {
     let absolute = std::path::absolute(path).map_err(io_error)?;
     let sessions = absolute.ancestors().skip(1).take(5).find(|dir| dir.file_name().is_some_and(|name| name == "sessions"));
-    sessions.and_then(|dir| find_file(dir, &format!("-{id}.jsonl"), 4)).ok_or_else(|| HistoryError::Incomplete(format!("missing upstream thread {id}")))
+    let suffixes = [format!("-{id}.jsonl"), format!("_{id}.jsonl")];
+    sessions.and_then(|dir| find_file(dir, &suffixes, 4)).ok_or_else(|| HistoryError::Incomplete(format!("missing upstream thread {id}")))
 }
 
-fn find_file(dir: &Path, suffix: &str, depth: usize) -> Option<PathBuf> {
+fn find_file(dir: &Path, suffixes: &[String], depth: usize) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()?.flatten() {
         // Ignore symlinks so a search cannot escape the sessions tree.
         let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_file() && entry.file_name().to_string_lossy().ends_with(suffix) {
+        if kind.is_file() && suffixes.iter().any(|suffix| entry.file_name().to_string_lossy().ends_with(suffix)) {
             return Some(entry.path());
         }
         if kind.is_dir()
             && depth > 0
-            && let Some(path) = find_file(&entry.path(), suffix, depth - 1)
+            && let Some(path) = find_file(&entry.path(), suffixes, depth - 1)
         {
             return Some(path);
         }

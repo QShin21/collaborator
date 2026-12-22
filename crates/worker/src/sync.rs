@@ -1,7 +1,7 @@
 //! Bringing a conversation's records up to date with the host's history, and deciding whether
 //! anything of it may be looked at.
 
-use crate::app::App;
+use crate::app::{App, lock};
 use collab_core::review::Seat;
 use collab_core::settings::Settings;
 use collab_core::transcript::{ThreadOrigin, ThreadSnapshot, Turn, TurnStatus};
@@ -9,6 +9,9 @@ use collab_core::util::now_ms;
 use collab_storage::{ThreadMeta, ThreadRow, s};
 use collab_supervision::deliver::Lang;
 use collab_supervision::render;
+
+/// The host needs a moment to write a turn down after it has said that the turn is over.
+const LAG_MS: i64 = 5_000;
 
 /// Whether a conversation is supervised, and if not, why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +92,11 @@ impl Ctx {
     }
 
     /// Read the thread's row again: the panel may have changed it while a model was answering.
+    /// After a pause the row does not say from which turn on may be sent until the history is
+    /// read again. This look goes on with what it was allowed to send, and never gets more.
     pub fn refresh(&mut self, app: &App) {
-        if let Ok(Some(thread)) = app.store.thread(&self.thread.thread_id) {
+        if let Ok(Some(mut thread)) = app.store.thread(&self.thread.thread_id) {
+            thread.send_from_turn = thread.send_from_turn.max(self.thread.send_from_turn);
             self.thread = thread;
         }
     }
@@ -103,6 +109,25 @@ impl Ctx {
         self.snapshot.turns.len() as u32
     }
 
+    /// A new hook can be waiting for this lane, or already retiring old messages.
+    /// Check the stored id after the host read and keep it stable through publication.
+    pub async fn lock_current<'a>(&self, app: &'a App, number: u32) -> Option<std::sync::MutexGuard<'a, ()>> {
+        let turn = self.turn(number)?;
+        if app.asked_again(self.thread_id())
+            && let Ok(settings) = app.store.settings()
+            && let Ok(Some(thread)) = app.store.thread(self.thread_id())
+            && matches!(stored_scope(&settings, &thread), Scope::Ready | Scope::Paused)
+            && let Ok(history) = app.history.read(&thread, &app.host()).await
+            // A shorter read alone is inconclusive. A changed id proves a rewrite.
+            && self.snapshot.turns.iter().zip(&history.turns).take(number as usize).any(|(old, new)| old.id != new.id)
+        {
+            return None;
+        }
+        let guard = lock(&app.publication);
+        let row = app.store.turn_by_number(self.thread_id(), number).ok()??;
+        (row.turn_id == turn.id).then_some(guard)
+    }
+
     /// Whether the turn is over. The host's history is not trusted for the newest turn alone:
     /// read from a second process, a running turn can look interrupted.
     pub fn finished(&self, number: u32) -> bool {
@@ -110,7 +135,15 @@ impl Ctx {
         if number < self.turn_count() || matches!(turn.status, TurnStatus::Completed | TurnStatus::Failed) {
             return true;
         }
-        self.thread.extra.active_turn.as_deref() != Some(turn.id.as_str())
+        self.thread.extra.active_turn.as_deref() != Some(turn.id.as_str()) && !self.outdated()
+    }
+
+    /// Whether the newest turn ended, or began, only after this snapshot was read: its answer is
+    /// not in here, and the event that said so has already asked for another look.
+    pub fn outdated(&self) -> bool {
+        self.snapshot.turns.last().is_some_and(|turn| {
+            (turn.status == TurnStatus::InProgress || turn.items.is_empty()) && self.thread.extra.active_turn.as_deref() != Some(turn.id.as_str())
+        })
     }
 }
 
@@ -200,6 +233,14 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
     {
         return Prepared::Retry;
     }
+    // A short prefix can be a lagging read. Give it the same retries as a missing
+    // hook event unless the host already shows a replacement message.
+    if !last_try
+        && snapshot.turns.len() < thread.turns_seen as usize
+        && snapshot.turns.last().is_none_or(|last| matches!(app.store.turn(thread_id, &last.id), Ok(Some(_))))
+    {
+        return Prepared::Retry;
+    }
     save_extra(app, &mut thread, |extra| extra.history_error = None);
     settle_newest(app, &thread, &mut snapshot);
 
@@ -238,21 +279,29 @@ fn worth_retrying(code: &str, thread: &ThreadRow) -> bool {
     thread.extra.active_turn.is_some() && !matches!(code, "no_codex" | "spawn")
 }
 
-/// Whether the newest event says a turn ended with words the history does not have yet.
+/// Whether a turn has just ended with words the history does not have yet.
 fn lags_behind(app: &App, thread_id: &str, snapshot: &ThreadSnapshot) -> bool {
     use collab_core::text::normalize;
     use collab_core::transcript::Item;
-    let events = app.store.events(thread_id, 1).unwrap_or_default();
-    let Some(stop) = events.last().filter(|event| event.name == "Stop") else { return false };
-    let (Some(turn_id), Some(said)) = (stop.turn_id.as_deref(), stop.detail.get("last_assistant_message").and_then(|v| v.as_str())) else { return false };
-    let wanted: String = normalize(said).chars().take(120).collect();
-    if wanted.is_empty() {
-        return false;
-    }
-    match snapshot.turns.iter().find(|turn| turn.id == turn_id) {
-        Some(turn) => !turn.items.iter().any(|item| matches!(item, Item::AgentMessage { text, .. } if normalize(text).contains(&wanted))),
-        None => true,
-    }
+    let events = app.store.events(thread_id, 16).unwrap_or_default();
+    events.iter().enumerate().filter(|(_, event)| event.name == "Stop").any(|(at, stop)| {
+        // A message that was waiting is sent the moment the turn before it ends. Its event must
+        // not hide that the history has yet to show how that turn ended.
+        let newest = at + 1 == events.len();
+        if !newest && now_ms() - stop.received_ms > LAG_MS {
+            return false;
+        }
+        let (Some(turn_id), Some(said)) = (stop.turn_id.as_deref(), stop.detail.get("last_assistant_message").and_then(|v| v.as_str())) else { return false };
+        let wanted: String = normalize(said).chars().take(120).collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        match snapshot.turns.iter().find(|turn| turn.id == turn_id) {
+            Some(turn) => !turn.items.iter().any(|item| matches!(item, Item::AgentMessage { text, .. } if normalize(text).contains(&wanted))),
+            // Something came after it: the turn may have been replaced.
+            None => newest,
+        }
+    })
 }
 
 /// Say of the newest turn what is known about it from the events.
@@ -282,17 +331,22 @@ fn settle_newest(app: &App, thread: &ThreadRow, snapshot: &mut ThreadSnapshot) {
 /// Make the turn rows say what the history says.
 fn reconcile(app: &App, thread: &mut ThreadRow, snapshot: &ThreadSnapshot) {
     let active = thread.extra.active_turn.clone();
+    // Retire the whole discarded suffix once, before reusing any of its numbers.
+    let keep: Vec<&str> = snapshot.turns.iter().map(|t| t.id.as_str()).collect();
+    match app.store.drop_turns_except(&thread.thread_id, &keep) {
+        Ok(0) => {}
+        Ok(n) => {
+            collab_platform::info!("{n} turns are no longer in the history and were forgotten");
+            if let Ok(Some(row)) = app.store.thread(&thread.thread_id) {
+                *thread = row;
+            }
+        }
+        Err(e) => collab_platform::error!("turn records could not be tidied: {e}"),
+    }
     for (i, turn) in snapshot.turns.iter().enumerate() {
         if let Err(e) = app.store.upsert_turn(&thread.thread_id, &turn.id, i as u32 + 1, turn.status, turn.started_at_ms, turn.completed_at_ms) {
             collab_platform::error!("a turn could not be recorded: {e}");
         }
-    }
-    // A conversation that was rolled back has fewer turns than before.
-    let keep: Vec<&str> = snapshot.turns.iter().map(|t| t.id.as_str()).collect();
-    match app.store.drop_turns_except(&thread.thread_id, &keep) {
-        Ok(0) => {}
-        Ok(n) => collab_platform::info!("{n} turns are no longer in the history and were forgotten"),
-        Err(e) => collab_platform::error!("turn records could not be tidied: {e}"),
     }
     // The history can know that a turn is over when the event that said so was lost.
     if let (Some(active), Some(turn)) = (active.as_deref(), snapshot.turns.last())

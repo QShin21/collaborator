@@ -34,7 +34,7 @@ async fn independent_plans_are_blind_even_when_the_assistants_plan_is_already_in
     let mut talk = Talk::new(&bench, "task");
     let begin = talk.begin("给订单导入加断点续传");
     let end = talk.end(vec![said("我换个方案，保存在内存")]);
-    bench.hook_only("task", begin);
+    bench.hook_only("task", begin).await;
     bench.hook("task", end).await;
     assert_eq!(bench.calls(Kind::Proposal), [(1, Strong), (2, Strong)]);
     for request in bench.shown(Kind::Proposal) {
@@ -244,7 +244,7 @@ async fn a_late_review_stays_with_its_turn_and_goal() {
         *lock(&delay.hold) = Some(Kind::Review);
         let mut talk = Talk::new(&bench, "task");
         talk.says("完成订单导入").await;
-        bench.hook_only("task", talk.end(vec![said("改了三个索引")]));
+        bench.hook_only("task", talk.end(vec![said("改了三个索引")])).await;
         delay.wait().await;
         let snap = bench.snapshot("task");
         assert_eq!(snap["activity"]["working_on"], "reviewing:1");
@@ -256,8 +256,8 @@ async fn a_late_review_stays_with_its_turn_and_goal() {
             let edited = bench.call("panel.edit_goal", json!({"host_thread_id":"task","args":args})).await.unwrap();
             assert_eq!(edited["goal_version"], 2);
         } else {
-            bench.hook_only("task", talk.begin("继续"));
-            bench.hook_only("task", talk.end(vec![said("已经回到主线")]));
+            bench.hook_only("task", talk.begin("继续")).await;
+            bench.hook_only("task", talk.end(vec![said("已经回到主线")])).await;
         }
         delay.release.notify_one();
         bench.app.settle().await;
