@@ -182,6 +182,14 @@ while read -r line; do :; done
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    // A process another test starts at this moment holds the file open for a moment longer, and until
+    // then it cannot be run. Without arguments it only ends.
+    for _ in 0..200 {
+        match std::process::Command::new(&program).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
+            _ => break,
+        }
+    }
     let reader = HistoryReader::new(ReaderConfig::new(program, Some(home.path().to_owned())));
     assert_eq!(reader.read_meta("from-shell").await.unwrap().thread_id, "from-shell");
     let pid = fs::read_to_string(home.path().join("pid")).unwrap().trim().parse::<u32>().unwrap();

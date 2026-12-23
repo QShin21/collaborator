@@ -53,6 +53,9 @@ function events(threadId) {
   }
 }
 const names = (list) => list.map((e) => e.name).join(' ');
+// The parent of a sub-agent. When the sub-agent is done just as the parent's turn ends, the host puts
+// the result into that turn, the assistant goes on, and the turn stops a second time.
+const onlyOwnTurn = (list, turnId) => /^UserPromptSubmit Stop( Stop)*$/.test(names(list)) && list.every((e) => e.turn_id === turnId);
 function threadIds() {
   const d = db();
   try {
@@ -191,7 +194,8 @@ try {
   check('这一轮里模型确实起了一个子代理', s1.status === 'completed' && !!spawned, parentTurns.error ?? s1.status);
   check('宿主对子代理线程也触发了钩子', a.notes.some((n) => n.method === 'hook/completed' && n.params?.threadId === spawned), spawned);
   await until(() => events(S.id).length >= 3);
-  check('父线程只有自己的三个事件', names(events(S.id)) === 'SessionStart UserPromptSubmit Stop', names(events(S.id)));
+  const own = events(S.id);
+  check('父线程只有自己的事件', onlyOwnTurn(own.slice(1), s1.turnId) && own[0].name === 'SessionStart', { turn: s1.turnId, got: own.map((e) => `${e.name}:${e.turn_id}`) });
   check('子代理线程没有被登记，也没有任何事件', !threadIds().includes(spawned) && events(spawned ?? 'none').length === 0 && threadIds().length === 4, threadIds());
 
   // ------------------------------------------------------------------------------------------
@@ -318,7 +322,7 @@ try {
   await sleep(1500);
   await until(() => events(D.id).length >= 5);
   const tailD = events(D.id).slice(3);
-  check('命令钩子下，子代理的事件没有混进父线程', d2.status === 'completed' && names(tailD) === 'UserPromptSubmit Stop' && tailD.every((e) => e.turn_id === d2.turnId) && threadIds().length === countThreads, { tail: tailD.map((e) => `${e.name}:${e.detail.prompt ?? ''}`), threads: threadIds().length, countThreads });
+  check('命令钩子下，子代理的事件没有混进父线程', d2.status === 'completed' && onlyOwnTurn(tailD, d2.turnId) && threadIds().length === countThreads, { turn: d2.turnId, tail: tailD.map((e) => `${e.name}:${e.turn_id}`), threads: threadIds().length, countThreads });
   await b.close();
   b = null;
 
