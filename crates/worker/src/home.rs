@@ -9,7 +9,7 @@ use collab_core::settings::{Intensity, PriceOverride, ProviderKind, Settings, Su
 use collab_core::util::now_ms;
 use collab_ipc::{RpcError, pending};
 use collab_providers::ModelInfo;
-use collab_storage::s;
+use collab_storage::{ThreadExtra, ThreadRow, s};
 use collab_supervision::model::reason_for;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -269,22 +269,44 @@ pub(crate) fn settings_update(app: &App, params: &Value) -> Result<Value, RpcErr
             return Err(RpcError::new("autostart", format!("没保存上：{e}")));
         }
     }
-    app.store.save_settings(&settings).map_err(db)?;
-    for line in &consented {
-        app.store.log_consent(now, line).map_err(db)?;
-    }
-
     // A directory that is no longer excluded: its conversations are supervised from here on,
     // and what is in them now is only sent when the user asked for that.
     let backfill = patch.get("backfill_excluded").and_then(Value::as_bool).unwrap_or(false);
-    if settings.excluded_dirs != before.excluded_dirs && !backfill {
-        for thread in app.store.recent_threads(500).map_err(db)? {
-            let freed = thread.cwd.as_deref().is_some_and(|cwd| before.is_excluded(cwd) && !settings.is_excluded(cwd));
-            if freed {
-                app.store.update_extra(&thread.thread_id, |extra| extra.from_next_read = true).map_err(db)?;
-                app.store.set_send_from_turn(&thread.thread_id, None).map_err(db)?;
+    let any_freed = before.excluded_dirs.iter().any(|dir| !settings.is_excluded(dir));
+    let freed = |thread: &ThreadRow| match thread.cwd.as_deref() {
+        Some(cwd) => before.is_excluded(cwd) && !settings.is_excluded(cwd),
+        // It may have been in there: its directory was never learned.
+        None => thread.may_be_excluded(&before),
+    };
+    let set_free = || -> Result<(), RpcError> {
+        if !any_freed {
+            return Ok(());
+        }
+        for thread in app.store.threads_where(freed).map_err(db)? {
+            if backfill {
+                let known = thread.cwd.is_some();
+                let free = |extra: &mut ThreadExtra| {
+                    extra.excluded_until_ms = 0;
+                    extra.agreed |= known;
+                };
+                app.store.update_extra(&thread.thread_id, free).map_err(db)?;
+            } else {
+                app.store.keep_private(&thread.thread_id, now_ms(), thread.cwd.is_some()).map_err(db)?;
             }
         }
+        Ok(())
+    };
+    // Before the setting is saved, or a look in between would send it all. What is said in the
+    // meantime is still said in an excluded directory.
+    if !backfill {
+        set_free()?;
+    }
+    app.store.save_settings(&settings).map_err(db)?;
+    if backfill {
+        set_free()?;
+    }
+    for line in &consented {
+        app.store.log_consent(now, line).map_err(db)?;
     }
     let budget_changed = settings.daily_budget_usd != before.daily_budget_usd || settings.thread_budget_usd != before.thread_budget_usd;
     revisit(app, if budget_changed { &["budget_daily", "budget_thread"] } else { &[] });

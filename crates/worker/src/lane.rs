@@ -188,6 +188,19 @@ async fn look(app: &App, thread_id: &str, last_try: bool) -> Next {
                 break;
             }
         }
+        // The user has said since this look began that nothing of what is there now is to be sent.
+        // What was asked for before that is still finished, as long as every turn it is about was
+        // begun by then. Anything else is for the next look, which starts from the new limit.
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.refresh(app);
+            if ctx.kept_back() {
+                let Ok(Some(job)) = app.store.next_job(thread_id) else { break };
+                if ctx.begun < ctx.turn_count() || job.created_ms >= ctx.thread.extra.sent_from_ms() {
+                    app.kick(thread_id);
+                    break;
+                }
+            }
+        }
         let job = match app.store.take_job(thread_id, now_ms()) {
             Ok(Some(job)) => job,
             Ok(None) => break,

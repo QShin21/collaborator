@@ -4,6 +4,7 @@
 //! review results, the user's decisions, usage) plus small bookkeeping about threads and events.
 //! It does not hold a copy of the conversation: text is read from the host when needed.
 
+mod private;
 mod schema;
 mod store;
 

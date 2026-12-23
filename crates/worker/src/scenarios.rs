@@ -89,10 +89,21 @@ impl Bench {
 
     /// A hook event arrives and is answered. The work it sets off goes on.
     async fn hook_only(&self, thread: &str, event: HookEvent) -> Value {
+        self.arrives(thread, event, now_ms()).await
+    }
+
+    /// The same at a time of the test's choosing.
+    async fn hook_at(&self, thread: &str, event: HookEvent, at_ms: i64) -> Value {
+        let answer = self.arrives(thread, event, at_ms).await;
+        self.app.settle().await;
+        answer
+    }
+
+    async fn arrives(&self, thread: &str, event: HookEvent, at_ms: i64) -> Value {
         let envelope = HookEnvelope {
             thread_id: thread.into(),
             session_id: Some(thread.into()),
-            received_at_ms: now_ms(),
+            received_at_ms: at_ms,
             delivery: Delivery::McpTool,
             agent_id: None,
             event,
@@ -177,12 +188,21 @@ struct Talk<'a> {
     cwd: Option<String>,
     created_at_ms: i64,
     origin: ThreadOrigin,
+    forked_from: Option<String>,
     turns: Vec<Turn>,
 }
 
 impl<'a> Talk<'a> {
     fn new(bench: &'a Bench, id: &str) -> Talk<'a> {
-        Talk { bench, id: id.to_string(), cwd: Some("/work/orders".to_string()), created_at_ms: now_ms(), origin: ThreadOrigin::Interactive, turns: Vec::new() }
+        Talk {
+            bench,
+            id: id.to_string(),
+            cwd: Some("/work/orders".to_string()),
+            created_at_ms: now_ms(),
+            origin: ThreadOrigin::Interactive,
+            forked_from: None,
+            turns: Vec::new(),
+        }
     }
 
     /// Make the host's history say what this conversation has come to.
@@ -193,6 +213,7 @@ impl<'a> Talk<'a> {
             title: Some("订单导入".to_string()),
             origin: self.origin,
             created_at_ms: Some(self.created_at_ms),
+            forked_from: self.forked_from.clone(),
             turns: self.turns.clone(),
             ..Default::default()
         };
@@ -209,10 +230,31 @@ impl<'a> Talk<'a> {
         if let Some(previous) = self.turns.last_mut().filter(|turn| turn.status == TurnStatus::Interrupted) {
             previous.status = TurnStatus::Completed;
         }
+        // Whatever was clicked before it was clicked at an earlier moment.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // Its hook comes in the same second. A click and the next message are a moment apart here, and
+        // the history tells only the second.
+        while now_ms() % 1000 > 950 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let id = format!("turn-{}", self.turns.len() + 1);
-        self.turns.push(Turn { id: id.clone(), status: TurnStatus::Interrupted, started_at_ms: Some(now_ms()), items: vec![user(text)], ..Default::default() });
+        self.turns.push(Turn {
+            id: id.clone(),
+            status: TurnStatus::Interrupted,
+            started_at_ms: Some(now_ms() / 1000 * 1000),
+            items: vec![user(text)],
+            ..Default::default()
+        });
         self.publish();
         HookEvent::UserPromptSubmit { turn_id: id, prompt: text.to_string() }
+    }
+
+    /// The same, with the second the host begins the turn in.
+    fn begin_at(&mut self, text: &str, second_ms: i64) -> HookEvent {
+        let event = self.begin(text);
+        self.turns.last_mut().unwrap().started_at_ms = Some(second_ms);
+        self.publish();
+        event
     }
 
     /// The assistant does its work and stops. The host fires the hook before it closes the turn.
@@ -2376,6 +2418,11 @@ fn steady() -> Scripted {
 }
 
 /// Hold one answer while the host or panel changes the conversation.
+/// A full second that has not begun yet.
+fn later_second() -> i64 {
+    now_ms() / 1000 * 1000 + 10_000
+}
+
 struct Delayed {
     models: Arc<Scripted>,
     hold: Mutex<Option<Kind>>,
@@ -2445,9 +2492,12 @@ impl Bench {
 mod credentials;
 mod evaluation;
 mod events;
+mod excluded;
 mod gate;
 mod intensity;
+mod pause_fuzz;
 mod periodic;
+mod private;
 mod relay;
 mod replay;
 mod requests;

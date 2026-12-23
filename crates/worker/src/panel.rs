@@ -38,7 +38,11 @@ fn lines_arg(params: &Value, name: &str) -> Vec<String> {
 
 fn thread_of(app: &App, params: &Value) -> Result<ThreadRow, RpcError> {
     let thread_id = panel_thread(app, params)?;
-    app.store.thread(&thread_id).map_err(db)?.ok_or_else(|| RpcError::new("no_content", "还没有收到这条对话的消息。"))
+    app.store.thread(&thread_id).map_err(db)?.ok_or_else(no_content)
+}
+
+fn no_content() -> RpcError {
+    RpcError::new("no_content", "还没有收到这条对话的消息。")
 }
 
 fn done(app: &App, thread_id: &str, answer: Value) -> Result<Value, RpcError> {
@@ -314,22 +318,21 @@ pub(crate) fn convene(app: &App, params: &Value) -> Result<Value, RpcError> {
 
 /// `pause`: stop or resume supervising this conversation.
 pub(crate) fn pause(app: &App, params: &Value) -> Result<Value, RpcError> {
-    let thread = thread_of(app, params)?;
-    let thread_id = thread.thread_id.as_str();
+    let thread_id = &panel_thread(app, params)?;
+    let before = app.store.is_paused(thread_id).map_err(db)?.ok_or_else(no_content)?;
     let paused = args(params).get("paused").and_then(Value::as_bool).ok_or_else(|| RpcError::bad_params("缺少要暂停还是恢复"))?;
     let backfill = args(params).get("backfill").and_then(Value::as_bool).unwrap_or(false);
-    if paused == thread.paused {
+    if paused == before {
         return Ok(json!({ "paused": paused }));
     }
-    app.store.set_paused(thread_id, paused).map_err(db)?;
-    if !paused {
+    if !paused && !backfill {
+        // Nothing from the pause may be sent, and what is sent has no gaps in it: the reviewers
+        // start again from the next turn, with the task state as it stands.
+        app.store.resume(thread_id, now_ms()).map_err(db)?;
+    } else {
+        app.store.set_paused(thread_id, paused).map_err(db)?;
         if backfill {
             app.store.requeue_skipped_turns(thread_id, "paused").map_err(db)?;
-        } else if thread.send_from_turn.is_some() {
-            // Nothing from the pause may be sent, and what is sent has no gaps in it: the
-            // reviewers start again from the next turn, with the task state as it stands.
-            app.store.update_extra(thread_id, |extra| extra.from_next_read = true).map_err(db)?;
-            app.store.set_send_from_turn(thread_id, None).map_err(db)?;
         }
     }
     app.kick(thread_id);
@@ -342,12 +345,7 @@ pub(crate) fn supervise(app: &App, params: &Value) -> Result<Value, RpcError> {
     let thread = thread_of(app, params)?;
     let thread_id = thread.thread_id.as_str();
     if thread.send_from_turn.is_none() {
-        app.store
-            .update_extra(thread_id, |extra| {
-                extra.from_next_read = true;
-                extra.consent_needed = false;
-            })
-            .map_err(db)?;
+        app.store.keep_private(thread_id, now_ms(), true).map_err(db)?;
         app.store.log_consent(now_ms(), &format!("supervise an earlier conversation from now on ({thread_id})")).map_err(db)?;
     }
     app.kick(thread_id);
@@ -358,14 +356,14 @@ pub(crate) fn supervise(app: &App, params: &Value) -> Result<Value, RpcError> {
 pub(crate) fn clear_data(app: &App, params: &Value) -> Result<Value, RpcError> {
     match text_arg(params, "scope").as_str() {
         "all" => {
-            app.store.clear_all().map_err(db)?;
+            app.store.clear_all(now_ms()).map_err(db)?;
             collab_platform::info!("all supervision records were cleared on request");
             app.touch();
             Ok(json!({ "cleared": "all" }))
         }
         "thread" => {
             let thread_id = panel_thread(app, params)?;
-            app.store.clear_thread(&thread_id).map_err(db)?;
+            app.store.clear_thread(&thread_id, now_ms()).map_err(db)?;
             collab_platform::info!("the records of one conversation were cleared on request");
             app.kick(&thread_id);
             app.touch();

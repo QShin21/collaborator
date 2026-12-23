@@ -1,7 +1,7 @@
 //! Bringing a conversation's records up to date with the host's history, and deciding whether
 //! anything of it may be looked at.
 
-use crate::app::{App, lock};
+use crate::app::{App, HostFacts, lock};
 use collab_core::review::Seat;
 use collab_core::settings::Settings;
 use collab_core::transcript::{ThreadOrigin, ThreadSnapshot, Turn, TurnStatus};
@@ -9,9 +9,10 @@ use collab_core::util::now_ms;
 use collab_storage::{ThreadMeta, ThreadRow, s};
 use collab_supervision::deliver::Lang;
 use collab_supervision::render;
+use std::collections::HashSet;
 
 /// The host needs a moment to write a turn down after it has said that the turn is over.
-const LAG_MS: i64 = 5_000;
+pub(crate) const LAG_MS: i64 = 5_000;
 
 /// Whether a conversation is supervised, and if not, why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,7 @@ pub(crate) fn stored_scope(settings: &Settings, thread: &ThreadRow) -> Scope {
         Scope::Cloud
     } else if thread.origin == ThreadOrigin::SubAgent || thread.parent_thread_id.is_some() {
         Scope::SubAgent
-    } else if thread.send_from_turn.is_none() && thread.extra.consent_needed {
+    } else if thread.send_from_turn.is_none() && thread.extra.consent_needed && !thread.extra.agreed {
         Scope::Undecided
     } else if thread.paused {
         Scope::Paused
@@ -68,11 +69,18 @@ pub(crate) fn stored_scope(settings: &Settings, thread: &ThreadRow) -> Scope {
     }
 }
 
+/// How far back it is looked for where a fork of a fork of … came from.
+const FORKS_FOLLOWED: usize = 8;
+
 /// Everything a look at a conversation works from.
 pub(crate) struct Ctx {
     pub settings: Settings,
     pub thread: ThreadRow,
     pub snapshot: ThreadSnapshot,
+    /// The moment this look keeps to. When the user moves it on, no further turn is begun.
+    pub sent_from_ms: i64,
+    /// The newest turn this look has checked or begun to check.
+    pub begun: u32,
     /// Reviewers that may be sent content now, in seat order.
     pub seats: Vec<Seat>,
     pub names: Vec<(Seat, String)>,
@@ -92,13 +100,17 @@ impl Ctx {
     }
 
     /// Read the thread's row again: the panel may have changed it while a model was answering.
-    /// After a pause the row does not say from which turn on may be sent until the history is
-    /// read again. This look goes on with what it was allowed to send, and never gets more.
+    /// This look goes on with what it was allowed to send, and never gets more.
     pub fn refresh(&mut self, app: &App) {
         if let Ok(Some(mut thread)) = app.store.thread(&self.thread.thread_id) {
             thread.send_from_turn = thread.send_from_turn.max(self.thread.send_from_turn);
             self.thread = thread;
         }
+    }
+
+    /// Whether the user has said since this look began that nothing of what is there now is sent.
+    pub fn kept_back(&self) -> bool {
+        self.thread.extra.sent_from_ms() > self.sent_from_ms
     }
 
     pub fn turn(&self, number: u32) -> Option<&Turn> {
@@ -207,6 +219,7 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
             Ok(meta) => {
                 note_meta(app, &mut thread, &meta, None);
                 if thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) {
+                    note_excluded(app, &mut thread);
                     return Prepared::Idle(Scope::Excluded);
                 }
             }
@@ -250,11 +263,30 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
     }
     if thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) {
         // Learned only now. Nothing of what was read is kept.
+        note_excluded(app, &mut thread);
         return Prepared::Idle(Scope::Excluded);
     }
 
     reconcile(app, &mut thread, &snapshot);
-    if thread.send_from_turn.is_none() && !decide_send_from(app, &settings, &mut thread, &snapshot) {
+    // From here on `thread` must be the row as it was after the history had been read: what was said
+    // in a pause that began and ended during the reading is in both or in neither.
+    let told = app.store.told_turns(thread_id).unwrap_or_default();
+    let forked = forked_at(&told, &thread, &snapshot);
+    // Once it is on record that something in it is private, it does not matter what becomes of the
+    // one it came from.
+    let on_record = (snapshot.forked_from.is_some() && thread.extra.private_until_ms > 0).then_some(forked);
+    if thread.send_from_turn.is_none()
+        && let Some(until) = inherited_limit(app, &settings, &thread, &snapshot, forked, &host).await.or(on_record)
+    {
+        if told.is_empty() {
+            // Whether the newest turn is its own or came with it shows with the next event. There is
+            // nothing to look at before that. That something in it is private is on record already.
+            save_extra(app, &mut thread, |extra| extra.private_until_ms = extra.private_until_ms.max(1));
+            return Prepared::Idle(Scope::Ready);
+        }
+        save_extra(app, &mut thread, |extra| extra.private_until_ms = extra.private_until_ms.max(until));
+    }
+    if !decide_send_from(app, &settings, &mut thread, &snapshot) {
         return Prepared::Idle(Scope::Undecided);
     }
 
@@ -265,7 +297,15 @@ pub(crate) async fn prepare(app: &App, thread_id: &str, last_try: bool) -> Prepa
     };
     save_extra(app, &mut thread, |extra| extra.lang = Some(lang.to_string()));
 
-    let ctx = Ctx { seats: settings.active_seats().iter().map(|s| s.seat).collect(), names: settings.display_names(), settings, thread, snapshot };
+    let ctx = Ctx {
+        seats: settings.active_seats().iter().map(|s| s.seat).collect(),
+        names: settings.display_names(),
+        sent_from_ms: thread.extra.sent_from_ms(),
+        begun: 0,
+        settings,
+        thread,
+        snapshot,
+    };
     if ctx.thread.paused {
         skip_unchecked(app, &ctx, "paused");
         return Prepared::Idle(Scope::Paused);
@@ -389,44 +429,104 @@ fn now_doing(turn: &Turn) -> Option<String> {
     })
 }
 
-/// Decide from which turn on a newly seen conversation may be sent. False: the user has to say.
-fn decide_send_from(app: &App, settings: &Settings, thread: &mut ThreadRow, snapshot: &ThreadSnapshot) -> bool {
-    let count = snapshot.turns.len() as u32;
-    let from = if thread.extra.from_next_read {
-        Some(count + 1)
-    } else {
-        let agreed = settings.consent.agreed_at_ms.unwrap_or(i64::MAX);
-        let active = thread.extra.active_turn.as_deref();
-        let earlier = snapshot.turns.iter().any(|turn| {
-            // For the running turn, the moment its message was sent is known from the event.
-            let started = if Some(turn.id.as_str()) == active { thread.extra.active_since_ms.or(turn.started_at_ms) } else { turn.started_at_ms };
-            match started {
-                Some(at) => at < agreed,
-                // No time is known for the turn. It counts as from before, unless the whole
-                // conversation is known to have begun after the user agreed.
-                None => snapshot.created_at_ms.is_none_or(|began| began < agreed),
-            }
-        });
-        if !earlier || settings.consent.include_existing_threads { Some(1) } else { None }
-    };
-    match from {
-        Some(from) => {
-            if let Err(e) = app.store.set_send_from_turn(&thread.thread_id, Some(from)) {
-                collab_platform::error!("the sending scope could not be saved: {e}");
-                return false;
-            }
-            thread.send_from_turn = Some(from);
-            save_extra(app, thread, |extra| {
-                extra.from_next_read = false;
-                extra.consent_needed = false;
-            });
-            true
+fn note_excluded(app: &App, thread: &mut ThreadRow) {
+    save_extra(app, thread, |extra| extra.excluded_until_ms = extra.excluded_until_ms.max(now_ms()));
+}
+
+/// When a fork was made. The first that is heard of it comes from within its first turn of its own,
+/// so that turn, which the host began a little earlier, must not count as made before. `told`: the
+/// turns there were events about, which are never those it was made with.
+fn forked_at(told: &HashSet<String>, thread: &ThreadRow, snapshot: &ThreadSnapshot) -> i64 {
+    let own = snapshot.turns.iter().position(|turn| told.contains(&turn.id));
+    let (inherited, own) = snapshot.turns.split_at(own.unwrap_or(snapshot.turns.len()));
+    let newest = inherited.iter().filter_map(|turn| turn.started_at_ms).max().map_or(0, |at| at + 1);
+    let begun = own.first().and_then(|turn| turn.started_at_ms).unwrap_or(i64::MAX);
+    begun.min(thread.first_seen_ms).max(newest)
+}
+
+/// A fork has the turns of the conversation it came from, under an id of its own. When that one
+/// holds something not to be sent, nothing from before the fork (`forked`) is: the moment is handed
+/// back.
+async fn inherited_limit(app: &App, settings: &Settings, thread: &ThreadRow, snapshot: &ThreadSnapshot, forked: i64, host: &HostFacts) -> Option<i64> {
+    let mut source = snapshot.forked_from.clone();
+    for _ in 0..FORKS_FOLLOWED {
+        let id = source?;
+        match app.store.private_until(&id, settings) {
+            Ok(Some(0)) => return None,
+            // The later of the two, in case the clock was set back in between.
+            Ok(Some(until)) => return Some(until.max(forked)),
+            Err(_) => return Some(forked),
+            Ok(None) => {}
         }
-        None => {
-            save_extra(app, thread, |extra| extra.consent_needed = true);
-            false
+        // Nothing is on record about it. It can be a fork itself.
+        let row = ThreadRow { thread_id: id, extra: Default::default(), ..thread.clone() };
+        source = match app.history.meta(&row, host).await {
+            Ok(meta) if !meta.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd)) => meta.forked_from,
+            // The host does not tell. What it came from can only be private if anything is.
+            Err(_) if settings.excluded_dirs.is_empty() && app.store.anything_private(settings).is_ok_and(|any| !any) => return None,
+            _ => return Some(forked),
+        };
+    }
+    source.map(|_| forked)
+}
+
+/// When each turn began. A hook tells it to the millisecond, the history to the second. A message
+/// added to a running turn has a hook too, and a hook can be slow: when the history knows of an
+/// earlier second, that is when it began.
+fn beginnings(app: &App, thread: &ThreadRow, snapshot: &ThreadSnapshot) -> Vec<Option<i64>> {
+    let told = app.store.prompt_times(&thread.thread_id).unwrap_or_default();
+    let began = |turn: &Turn| match (told.get(&turn.id).copied(), turn.started_at_ms) {
+        (Some(told), Some(second)) if told >= second + 1000 => Some(second),
+        (told, second) => told.or(second),
+    };
+    snapshot.turns.iter().map(began).collect()
+}
+
+/// The first turn that may be sent when nothing that began before `from_ms` may.
+fn first_sendable(began: &[Option<i64>], from_ms: i64) -> u32 {
+    let mut first = if from_ms > 0 { None } else { Some(1) };
+    for (number, at) in (1..).zip(began) {
+        match at {
+            Some(at) if *at < from_ms => first = None,
+            Some(_) => first = first.or(Some(number)),
+            // Nobody knows when it began. It goes with the turn before it.
+            None => {}
         }
     }
+    first.unwrap_or(began.len() as u32 + 1)
+}
+
+/// Settle from which turn on the conversation may be sent. False: the user has to say.
+fn decide_send_from(app: &App, settings: &Settings, thread: &mut ThreadRow, snapshot: &ThreadSnapshot) -> bool {
+    let began = beginnings(app, thread, snapshot);
+    if thread.send_from_turn.is_none() && !settings.consent.include_existing_threads {
+        let agreed = settings.consent.agreed_at_ms.unwrap_or(i64::MAX);
+        let earlier = began.iter().any(|at| match at {
+            Some(at) => *at < agreed,
+            // No time is known for the turn. It counts as from before, unless the whole
+            // conversation is known to have begun after the user agreed. A fork can be younger
+            // than what is in it.
+            None => snapshot.forked_from.is_some() || snapshot.created_at_ms.is_none_or(|began| began < agreed),
+        });
+        if earlier && !thread.extra.agreed {
+            save_extra(app, thread, |extra| extra.consent_needed = true);
+            return false;
+        }
+        if earlier {
+            // It is supervised, but what was said before the user agreed to that is not part of it.
+            save_extra(app, thread, |extra| extra.private_until_ms = extra.private_until_ms.max(agreed));
+        }
+    }
+    let from = first_sendable(&began, thread.extra.sent_from_ms());
+    if thread.send_from_turn != Some(from) {
+        if let Err(e) = app.store.set_send_from_turn(&thread.thread_id, Some(from)) {
+            collab_platform::error!("the sending scope could not be saved: {e}");
+            return false;
+        }
+        thread.send_from_turn = Some(from);
+    }
+    save_extra(app, thread, |extra| extra.consent_needed = false);
+    true
 }
 
 /// Mark the finished turns nobody looked at as not to be looked at.
@@ -442,5 +542,22 @@ pub(crate) fn skip_unchecked(app: &App, ctx: &Ctx, why: &str) {
         {
             collab_platform::error!("a turn could not be marked: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_sendable;
+
+    #[test]
+    fn sending_starts_after_the_last_turn_from_before_the_moment() {
+        assert_eq!(first_sendable(&[Some(1), Some(9), Some(2), Some(9)], 5), 4);
+        assert_eq!(first_sendable(&[Some(1), Some(5)], 5), 2);
+        assert_eq!(first_sendable(&[Some(1), Some(4)], 5), 3);
+        // A turn nobody knows the time of goes with the one before it.
+        assert_eq!(first_sendable(&[Some(1), None, Some(9)], 5), 3);
+        assert_eq!(first_sendable(&[Some(1), Some(9), None], 5), 2);
+        assert_eq!(first_sendable(&[None, None], 5), 3);
+        assert_eq!(first_sendable(&[None, None], 0), 1);
     }
 }

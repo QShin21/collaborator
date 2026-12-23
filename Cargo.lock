@@ -232,6 +232,7 @@ dependencies = [
  "collab-providers",
  "collab-storage",
  "collab-supervision",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

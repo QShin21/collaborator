@@ -114,13 +114,14 @@ fn long_enough(text: &str) -> bool {
 }
 
 /// Look at turn `turn` (1-based) of the conversation. A turn outside the snapshot gives no signals.
-pub fn detect(snapshot: &ThreadSnapshot, turn: u32, state: &TaskState) -> Signals {
+/// It is compared with turns from `from` on only: of those before it, reviewers are told nothing.
+pub fn detect(snapshot: &ThreadSnapshot, from: u32, turn: u32, state: &TaskState) -> Signals {
     let index = turn as usize;
     if index == 0 || index > snapshot.turns.len() {
         return Signals::default();
     }
     let current = &snapshot.turns[index - 1];
-    let first = index.saturating_sub(LOOKBACK_TURNS).max(1);
+    let first = index.saturating_sub(LOOKBACK_TURNS).max(from as usize).max(1);
     let recent = || (first..=index).map(|n| (n as u32, &snapshot.turns[n - 1]));
 
     // The same command failing with the same error.
@@ -205,13 +206,13 @@ mod tests {
             turn(vec![user("继续"), run("cargo  test", 101, again), answer("换个写法试试")]),
             turn(vec![user("好"), run("cargo test", 101, same), answer("还是不行，我再看看")]),
         ]);
-        let signals = detect(&stuck, 3, &TaskState::default());
+        let signals = detect(&stuck, 1, 3, &TaskState::default());
         let failure = signals.repeated_failure.clone().unwrap();
         assert_eq!((failure.times, failure.turns.clone(), failure.command.as_str()), (3, vec![1, 2, 3], "cargo test"));
         assert!(signals.looping());
         assert!(signals.lines()[0].contains("失败了 3 次（第 1、2、3 轮）：cargo test"));
         // Twice is worth mentioning but not yet a reason to escalate.
-        let twice = detect(&stuck, 2, &TaskState::default());
+        let twice = detect(&stuck, 1, 2, &TaskState::default());
         assert_eq!(twice.repeated_failure.as_ref().unwrap().times, 2);
         assert!(!twice.looping());
 
@@ -221,7 +222,7 @@ mod tests {
             turn(vec![user("继续"), run("cargo test", 101, "error[E0308]: mismatched types")]),
             turn(vec![user("继续"), run("cargo test", 101, "assertion failed: rows == 3"), run("cargo test", 0, "ok")]),
         ]);
-        let signals = detect(&debugging, 3, &TaskState::default());
+        let signals = detect(&debugging, 1, 3, &TaskState::default());
         assert_eq!(signals.repeated_failure, None);
         assert!(!signals.looping());
 
@@ -230,7 +231,7 @@ mod tests {
             turn(vec![run("npm test", 1, "TypeError: x is undefined"), run("npm test", 1, "TypeError: x is undefined")]),
             turn(vec![run("npm test", 0, "ok")]),
         ]);
-        assert_eq!(detect(&fixed, 2, &TaskState::default()).repeated_failure, None);
+        assert_eq!(detect(&fixed, 1, 2, &TaskState::default()).repeated_failure, None);
     }
 
     #[test]
@@ -240,20 +241,20 @@ mod tests {
             turn(vec![user("重复导入会不会产生重复行？"), answer("不会，写入用的是 upsert。")]),
             turn(vec![user("把订单导入改成断点续传，注意不能丢数据！"), answer("我已经把导入改成了断点续传，游标保存在 import_cursor 表里")]),
         ]);
-        let signals = detect(&t, 3, &TaskState::default());
+        let signals = detect(&t, 1, 3, &TaskState::default());
         assert_eq!((signals.repeated_answer, signals.repeated_request), (Some(1), Some(1)));
         assert!(signals.looping(), "the user repeating the request and getting the same answer needs a closer look");
-        assert_eq!(detect(&t, 2, &TaskState::default()), Signals::default());
+        assert_eq!(detect(&t, 1, 2, &TaskState::default()), Signals::default());
         // Short answers such as "好的" never count as repeats.
         let short = thread(vec![turn(vec![user("继续"), answer("好的")]), turn(vec![user("继续"), answer("好的")])]);
-        assert!(detect(&short, 2, &TaskState::default()).is_empty());
+        assert!(detect(&short, 1, 2, &TaskState::default()).is_empty());
 
         let mut state = TaskState::default();
         for turn in 1..=3 {
             let note = AttemptNote { what: "重跑迁移脚本".into(), outcome: Outcome::Failed, repeats_earlier: turn > 1 };
             state.apply(&StateUpdate { attempt: note, ..Default::default() }, turn, Role::Primary);
         }
-        let signals = detect(&short, 1, &state);
+        let signals = detect(&short, 1, 1, &state);
         assert_eq!(signals.worst_attempt, Some(("重跑迁移脚本".into(), 3)));
         assert!(signals.looping());
         assert!(signals.lines()[0].contains("已经试了 3 次"));
@@ -266,11 +267,11 @@ mod tests {
         let mut failed = turn(vec![user("继续")]);
         failed.status = TurnStatus::Failed;
         let t = thread(vec![compacted, failed]);
-        let first = detect(&t, 1, &TaskState::default());
+        let first = detect(&t, 1, 1, &TaskState::default());
         assert!(first.compacted && first.interrupted && !first.failed && !first.looping());
         assert_eq!(first.lines().len(), 2);
-        assert!(detect(&t, 2, &TaskState::default()).failed);
-        assert_eq!(detect(&t, 0, &TaskState::default()), Signals::default());
-        assert_eq!(detect(&t, 9, &TaskState::default()), Signals::default());
+        assert!(detect(&t, 1, 2, &TaskState::default()).failed);
+        assert_eq!(detect(&t, 1, 0, &TaskState::default()), Signals::default());
+        assert_eq!(detect(&t, 1, 9, &TaskState::default()), Signals::default());
     }
 }

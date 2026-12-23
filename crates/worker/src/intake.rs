@@ -5,7 +5,7 @@
 
 use crate::app::{App, db, lock};
 use crate::giveback;
-use crate::sync::{Scope, stored_scope};
+use crate::sync::{LAG_MS, Scope, stored_scope};
 use collab_core::event::{HookEnvelope, HookEvent, HookOutput};
 use collab_core::settings::Settings;
 use collab_core::text::truncate_chars;
@@ -53,8 +53,8 @@ pub fn replay(app: &App, envelope: &HookEnvelope, host: &Value) -> Result<(), Rp
 pub fn record(app: &App, settings: &Settings, envelope: &HookEnvelope) -> Result<ThreadRow, RpcError> {
     // An event from the queue can arrive after newer ones. It is kept, but it does not get to
     // turn back the thread's picture of what is running now.
-    let known_until = app.store.thread(&envelope.thread_id).map_err(db)?.map(|t| t.last_event_ms);
-    let late = known_until.is_some_and(|latest| envelope.received_at_ms < latest);
+    let before = app.store.thread(&envelope.thread_id).map_err(db)?;
+    let late = before.as_ref().is_some_and(|thread| envelope.received_at_ms < thread.last_event_ms);
     let cwd = match &envelope.event {
         HookEvent::SessionStart { cwd, .. } => cwd.as_deref(),
         _ => None,
@@ -71,7 +71,12 @@ pub fn record(app: &App, settings: &Settings, envelope: &HookEnvelope) -> Result
     let delivery = serde_json::to_value(envelope.delivery).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     // A conversation in a directory the user excluded is not read, and what its events carry of
     // it is not kept either. That the events happened is still recorded.
-    let keep_text = !thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd));
+    let excluded = thread.cwd.as_deref().is_some_and(|cwd| settings.is_excluded(cwd));
+    let keep_text = !excluded;
+    // It can leave the directory. What was said in there stays unsent, also when another excluded
+    // directory it goes to is freed. The host has begun the turn this event is from a little earlier.
+    let left = before.as_ref().filter(|before| before.cwd != thread.cwd && before.may_be_excluded(settings));
+    let left = left.map(|before| (before.last_event_ms + 1).min(envelope.received_at_ms).max(envelope.received_at_ms - LAG_MS));
     // PostCompact may omit the id. Only a live event can safely inherit the active turn.
     let turn_id = match &envelope.event {
         HookEvent::PostCompact { .. } if !late => envelope.event.turn_id().or(thread.extra.active_turn.as_deref()),
@@ -82,32 +87,40 @@ pub fn record(app: &App, settings: &Settings, envelope: &HookEnvelope) -> Result
         .map_err(db)?;
 
     let at = envelope.received_at_ms;
-    let updated = app.store.update_extra(&envelope.thread_id, |extra| match &envelope.event {
-        HookEvent::SessionStart { transcript_path, model, .. } => {
-            if transcript_path.is_some() {
-                extra.transcript_path = transcript_path.clone();
-            }
-            if model.is_some() {
-                extra.model = model.clone();
-            }
+    let updated = app.store.update_extra(&envelope.thread_id, |extra| {
+        if excluded {
+            extra.excluded_until_ms = extra.excluded_until_ms.max(at + 1);
         }
-        HookEvent::UserPromptSubmit { turn_id, .. } if !late => {
-            extra.active_turn = Some(turn_id.clone()).filter(|t| !t.is_empty());
-            extra.active_since_ms = Some(at);
-            extra.now_doing = None;
-            extra.gate_phase = None;
-            extra.gate_since_ms = None;
+        if let Some(until) = left {
+            extra.private_until_ms = extra.private_until_ms.max(until);
         }
-        HookEvent::Stop { .. } | HookEvent::Interrupt { .. } if !late => {
-            extra.active_turn = None;
-            extra.active_since_ms = None;
-            extra.now_doing = None;
-            if matches!(envelope.event, HookEvent::Interrupt { .. }) {
+        match &envelope.event {
+            HookEvent::SessionStart { transcript_path, model, .. } => {
+                if transcript_path.is_some() {
+                    extra.transcript_path = transcript_path.clone();
+                }
+                if model.is_some() {
+                    extra.model = model.clone();
+                }
+            }
+            HookEvent::UserPromptSubmit { turn_id, .. } if !late => {
+                extra.active_turn = Some(turn_id.clone()).filter(|t| !t.is_empty());
+                extra.active_since_ms = Some(at);
+                extra.now_doing = None;
                 extra.gate_phase = None;
                 extra.gate_since_ms = None;
             }
+            HookEvent::Stop { .. } | HookEvent::Interrupt { .. } if !late => {
+                extra.active_turn = None;
+                extra.active_since_ms = None;
+                extra.now_doing = None;
+                if matches!(envelope.event, HookEvent::Interrupt { .. }) {
+                    extra.gate_phase = None;
+                    extra.gate_since_ms = None;
+                }
+            }
+            _ => {}
         }
-        _ => {}
     });
     if let Some(extra) = updated.map_err(db)? {
         thread.extra = extra;

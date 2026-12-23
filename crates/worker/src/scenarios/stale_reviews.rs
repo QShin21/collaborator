@@ -1729,6 +1729,8 @@ async fn a_pause_during_a_call_does_not_open_up_what_was_said_during_an_earlier_
         delay.wait().await;
         if then == Kind::Answer {
             request_while_busy(&bench, "panel.ask", json!({"question":"方案对吗？"})).await;
+            // The question comes before the pause, not in the same millisecond.
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         bench.call("panel.pause", pause(true)).await.unwrap();
         bench.call("panel.pause", pause(false)).await.unwrap();
@@ -1766,4 +1768,29 @@ async fn what_0_5_0_left_of_discarded_turns_does_not_hold_back_new_reviews() {
     let sent = talk.says("继续").await;
     let told = relayed(&sent);
     assert!(told.contains("第一轮评审 的结论") && told.contains("第一轮评审 的返工") && !told.contains("旧的第九轮"), "{told}");
+}
+
+/// The user settled a question, went back to before the message it came from, and changes the
+/// answer then: a settled question does not go with its turn, and neither does a reopened one.
+#[tokio::test]
+async fn a_settled_question_can_still_be_changed_after_going_back() {
+    for how in ["record", "draft"] {
+        let models = steady();
+        models.replace(1, Kind::Review, Ok(strict_review()));
+        let bench = Bench::new(settings(1), models);
+        let mut talk = Talk::new(&bench, "task");
+        for words in ["加断点续传", "继续", "再继续"] {
+            talk.turn(words, vec![said("我改了三个索引。")]).await;
+        }
+        bench.panel("convene", "task", json!({})).await.unwrap();
+        let status = |bench: &Bench| bench.snapshot("task")["decisions"][0]["status"].clone();
+        let id = bench.snapshot("task")["decisions"][0]["id"].clone();
+        bench.panel("decide", "task", json!({"id": id, "how": how, "choice": 0})).await.unwrap();
+        bench.hook("task", rewrite(&mut talk, 2)).await;
+        assert_eq!(status(&bench), "recorded", "{how}");
+        bench.panel("decide", "task", json!({"id": id, "how": "reopen"})).await.unwrap();
+        talk.answers(vec![said("好。")]).await;
+        assert_eq!(status(&bench), "pending", "{how}");
+        bench.panel("decide", "task", json!({"id": id, "how": "record", "choice": 1})).await.unwrap();
+    }
 }

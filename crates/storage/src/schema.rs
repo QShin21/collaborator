@@ -4,7 +4,8 @@
 //! edited; a change to the schema is a new entry at the end.
 
 use crate::{Result, StoreError};
-use rusqlite::Connection;
+use collab_core::settings::Settings;
+use rusqlite::{Connection, OptionalExtension};
 
 pub const MIGRATIONS: &[&str] = &[
     // 1: initial schema.
@@ -192,7 +193,59 @@ pub const MIGRATIONS: &[&str] = &[
         what  TEXT NOT NULL
     ) STRICT;
     "#,
+    // 2: what is not to be sent is told by when a turn began, not by its number.
+    r#"
+    -- Conversations whose records were cleared, and of which something is not to be sent. A row
+    -- goes back into `thread` when the conversation goes on.
+    CREATE TABLE held_back (
+        thread_id TEXT PRIMARY KEY,
+        paused    INTEGER NOT NULL,
+        -- Whether the user has settled that it is supervised.
+        agreed    INTEGER NOT NULL,
+        until_ms  INTEGER NOT NULL
+    ) STRICT;
+
+    -- Before, nobody kept a fork from sending what its source kept back.
+    WITH RECURSIVE limited (thread_id) AS (
+        SELECT thread_id FROM thread WHERE paused = 1 OR send_from_turn > 1 OR extra_json ->> 'from_next_read'
+        UNION
+        SELECT thread.thread_id FROM thread JOIN limited ON thread.forked_from = limited.thread_id
+    )
+    UPDATE thread SET extra_json = json_set(extra_json, '$.private_until_ms', first_seen_ms)
+    WHERE forked_from IN (SELECT thread_id FROM limited);
+
+    -- A number above 1 said where sending starts: when the first message of that turn was sent. Where
+    -- nobody noted that, all that was heard of counts. A message that is still waiting to be read in
+    -- does not.
+    UPDATE thread SET extra_json = json_set(extra_json, '$.private_until_ms', COALESCE(
+        (SELECT MIN(event.received_ms) FROM turn JOIN event ON event.thread_id = turn.thread_id AND event.turn_id = turn.turn_id
+         WHERE turn.thread_id = thread.thread_id AND turn.number = thread.send_from_turn AND event.name = 'UserPromptSubmit'),
+        last_event_ms + 1))
+    WHERE send_from_turn > 1 OR extra_json ->> 'from_next_read';
+    UPDATE thread SET extra_json = json_set(extra_json, '$.agreed', json('true')) WHERE extra_json ->> 'from_next_read';
+    "#,
 ];
+
+/// The part of the second step that needs the user's list of directories: a fork may be in another
+/// directory than the conversation it came from, and still has all that was said in there.
+fn limit_forks_of_excluded(conn: &Connection) -> Result<()> {
+    let settings: Option<String> = conn.query_row("SELECT value FROM setting WHERE key = 'settings'", [], |r| r.get(0)).optional()?;
+    let settings = settings.and_then(|text| serde_json::from_str::<Settings>(&text).ok()).unwrap_or_default();
+    let mut stmt = conn.prepare("SELECT thread_id, cwd FROM thread WHERE cwd IS NOT NULL")?;
+    let threads = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let excluded: Vec<&String> = threads.iter().filter(|(_, cwd)| settings.is_excluded(cwd)).map(|(id, _)| id).collect();
+    conn.execute(
+        "WITH RECURSIVE limited (thread_id) AS (
+             SELECT value FROM json_each(?1)
+             UNION
+             SELECT thread.thread_id FROM thread JOIN limited ON thread.forked_from = limited.thread_id
+         )
+         UPDATE thread SET extra_json = json_set(extra_json, '$.private_until_ms', MAX(COALESCE(extra_json ->> 'private_until_ms', 0), first_seen_ms))
+         WHERE forked_from IN (SELECT thread_id FROM limited)",
+        [serde_json::to_string(&excluded)?],
+    )?;
+    Ok(())
+}
 
 /// Bring the database to the current schema version.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
@@ -204,6 +257,9 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        if i == 1 {
+            limit_forks_of_excluded(&tx)?;
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }

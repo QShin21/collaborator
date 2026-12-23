@@ -197,7 +197,7 @@ fn apply_retention(app: &App, now: i64) {
             return;
         }
     };
-    match app.store.purge_idle_threads(now - days * 24 * 60 * 60 * 1000) {
+    match app.store.purge_idle_threads(now - days * 24 * 60 * 60 * 1000, now_ms()) {
         Ok(0) => {}
         Ok(n) => collab_platform::info!("removed the records of {n} conversations idle for more than {days} days"),
         Err(e) => collab_platform::warn!("retention failed: {e}"),

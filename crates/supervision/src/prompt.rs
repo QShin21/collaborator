@@ -369,7 +369,7 @@ mod tests {
     fn a_check_puts_the_conversation_first_and_what_changes_last() {
         let (snapshot, state) = (conversation(), state());
         let material = material(&snapshot, &state, false);
-        let observed = signals::detect(&snapshot, 7, &state);
+        let observed = signals::detect(&snapshot, 1, 7, &state);
         let sent = [SentDecision { id: "D3".into(), question: "失败的行怎么处理".into(), choice: "整批回滚".into(), turn: 5 }];
         let request = quick_check(&Situation { material: &material, state: &state, signals: &observed, sent: &sent });
         assert_eq!((request.kind, request.schema_name, request.effort), (Kind::Quick, "quick_check", Effort::Low));

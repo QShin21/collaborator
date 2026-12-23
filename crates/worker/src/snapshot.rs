@@ -26,7 +26,7 @@ const RECORDS_SHOWN: u32 = 20;
 const TRAIL_SHOWN: usize = 16;
 const DECIDED_SHOWN: usize = 5;
 
-fn scope_note(scope: Scope, thread: &ThreadRow) -> &'static str {
+fn scope_note(scope: Scope, thread: Option<&ThreadRow>) -> &'static str {
     match scope {
         Scope::Ready => "",
         Scope::Unconfigured => "还没有配置监督模型。",
@@ -35,7 +35,7 @@ fn scope_note(scope: Scope, thread: &ThreadRow) -> &'static str {
         Scope::SubAgent => "这是 GPT 自己开的子任务，不单独监督。",
         Scope::Undecided => "这条对话开始于你开启监督之前，默认不监督。",
         Scope::Paused => "监督已暂停。暂停期间的消息不会发送给监督方，恢复后也不会自动补发。",
-        Scope::Unreadable => crate::history::reason_for(thread.extra.history_error.as_deref().unwrap_or_default()),
+        Scope::Unreadable => crate::history::reason_for(thread.and_then(|thread| thread.extra.history_error.as_deref()).unwrap_or_default()),
     }
 }
 
@@ -411,19 +411,26 @@ pub fn build(app: &App, thread_id: &str) -> Result<Value> {
     let names = settings.display_names();
     let events = app.store.event_count(thread_id)?;
     let Some(thread) = app.store.thread(thread_id)? else {
+        // Its records can have been cleared during a pause, which goes on.
+        let paused = app.store.is_paused(thread_id)?.unwrap_or(false);
+        let scope = match (settings.setup_complete(), paused) {
+            (false, _) => Scope::Unconfigured,
+            (true, true) => Scope::Paused,
+            (true, false) => Scope::Ready,
+        };
         return Ok(json!({
             "version": -1,
             "now_ms": now_ms(),
             "setup_complete": settings.setup_complete(),
             "known": false,
-            "scope": if settings.setup_complete() { Scope::Ready.as_str() } else { Scope::Unconfigured.as_str() },
-            "scope_note": if settings.setup_complete() { "" } else { "还没有配置监督模型。" },
+            "scope": scope.as_str(),
+            "scope_note": scope_note(scope, None),
             "supervisors": supervisors(&names),
             "banners": banners(app, &settings, thread_id),
             "top": { "verdict": null, "label": "还没有判断", "status": { "code": "no_content", "text": "" } },
             "trail": [],
             "events": events,
-            "paused": false,
+            "paused": paused,
         }));
     };
     let scope = stored_scope(&settings, &thread);
@@ -447,7 +454,7 @@ pub fn build(app: &App, thread_id: &str) -> Result<Value> {
         "setup_complete": settings.setup_complete(),
         "known": true,
         "scope": scope.as_str(),
-        "scope_note": scope_note(scope, &thread),
+        "scope_note": scope_note(scope, Some(&thread)),
         "title": thread.title,
         "supervisors": supervisors(&names),
         "banners": banners(app, &settings, thread_id),

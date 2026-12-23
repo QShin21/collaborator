@@ -130,9 +130,17 @@ pub struct ThreadExtra {
     /// not said to supervise it from here on.
     #[serde(default)]
     pub consent_needed: bool,
-    /// Supervise from the next reading on, without anything that is in the conversation by then.
+    /// The user has said so since.
     #[serde(default)]
-    pub from_next_read: bool,
+    pub agreed: bool,
+    /// Turns that began before this moment are never sent: what was said during a pause, and what
+    /// was there when the user cleared the records or agreed to supervision from then on.
+    #[serde(default)]
+    pub private_until_ms: i64,
+    /// The same for what was said in the directory it is in, while that is excluded. The user can
+    /// ask for that part to be looked at after all.
+    #[serde(default)]
+    pub excluded_until_ms: i64,
     /// The turn whose direction verdict was last attached for the assistant.
     #[serde(default)]
     pub relayed_check_turn: u32,
@@ -438,10 +446,10 @@ fn json_or_default<T: DeserializeOwned + Default>(text: &str) -> T {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-const THREAD_COLUMNS: &str = "thread_id, session_id, cwd, title, origin, parent_thread_id, forked_from, codex_home, first_seen_ms, \
+pub(crate) const THREAD_COLUMNS: &str = "thread_id, session_id, cwd, title, origin, parent_thread_id, forked_from, codex_home, first_seen_ms, \
      last_event_ms, paused, send_from_turn, state_json, version, turns_seen, last_review_turn, relay_notified, extra_json";
 
-fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadRow> {
+pub(crate) fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadRow> {
     Ok(ThreadRow {
         thread_id: r.get(0)?,
         session_id: r.get(1)?,
@@ -596,7 +604,7 @@ impl Store {
         Ok(Store { conn: Mutex::new(conn) })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -638,13 +646,16 @@ impl Store {
     /// Register a thread on its first event, or refresh what an event tells about it.
     /// Returns the row and whether it was created by this call.
     pub fn touch_thread(&self, seed: &ThreadSeed<'_>) -> Result<(ThreadRow, bool)> {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        let conn = conn.transaction()?;
         let created = conn.execute(
             "INSERT INTO thread (thread_id, session_id, cwd, codex_home, first_seen_ms, last_event_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT (thread_id) DO NOTHING",
             params![seed.thread_id, seed.session_id, seed.cwd, seed.codex_home, seed.now_ms],
         )? == 1;
-        if !created {
+        if created {
+            Self::take_up_again(&conn, seed.thread_id)?;
+        } else {
             conn.execute(
                 "UPDATE thread SET last_event_ms = MAX(last_event_ms, ?2), session_id = COALESCE(?3, session_id), cwd = COALESCE(?4, cwd),
                         codex_home = COALESCE(?5, codex_home)
@@ -653,6 +664,7 @@ impl Store {
             )?;
         }
         let row = conn.query_row(&format!("SELECT {THREAD_COLUMNS} FROM thread WHERE thread_id = ?1"), [seed.thread_id], thread_from_row)?;
+        conn.commit()?;
         Ok((row, created))
     }
 
@@ -667,11 +679,6 @@ impl Store {
              WHERE thread_id = ?1",
             params![thread_id, meta.title, meta.cwd, origin_str(meta.origin), meta.parent_thread_id, meta.forked_from, meta.turns_seen],
         )?;
-        Ok(())
-    }
-
-    pub fn set_paused(&self, thread_id: &str, paused: bool) -> Result<()> {
-        self.conn().execute("UPDATE thread SET paused = ?2, version = version + 1 WHERE thread_id = ?1", params![thread_id, paused as i64])?;
         Ok(())
     }
 
@@ -1029,7 +1036,8 @@ impl Store {
             params![thread_id, keep.len() as i64],
         )?;
         // It dropped nothing but the rows of such turns. What was found about them would outrank what
-        // is found about the turns that get their numbers next.
+        // is found about the turns that get their numbers next. A question the user has settled, and
+        // opened again to change the answer, stays.
         let mut left = tx.execute(
             "UPDATE round SET detail_json = json_set(detail_json, '$.superseded', json('true'))
              WHERE thread_id = ?1 AND turn_number > ?2 AND kind IN ('review', 'compare', 'proposal') AND detail_json ->> 'superseded' IS NOT 1",
@@ -1040,7 +1048,7 @@ impl Store {
             params![thread_id, keep.len() as i64],
         )?;
         left += tx.execute(
-            "UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND turn_number > ?2 AND status = 'pending'",
+            "UPDATE decision SET status = 'superseded' WHERE thread_id = ?1 AND turn_number > ?2 AND status = 'pending' AND decided_ms IS NULL",
             params![thread_id, keep.len() as i64],
         )?;
         if left > 0 {
@@ -1513,49 +1521,6 @@ impl Store {
         )? != 0)
     }
 
-    // ---- clearing --------------------------------------------------------------------------
-
-    /// Delete everything derived for one thread. The thread row stays (so events keep being
-    /// attributed) but loses its task state; supervision continues from the next turn.
-    pub fn clear_thread(&self, thread_id: &str) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [thread_id])?;
-        }
-        tx.execute(
-            "UPDATE thread SET state_json = '{}', extra_json = '{}', last_review_turn = 0, relay_notified = 0, version = version + 1,
-                    send_from_turn = CASE WHEN send_from_turn IS NULL THEN NULL ELSE turns_seen + 1 END
-             WHERE thread_id = ?1",
-            [thread_id],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Delete all review records, task states and decisions. Settings stay.
-    pub fn clear_all(&self) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job", "thread"] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Delete records of threads that had no event since `cutoff_ms`. Returns how many threads.
-    pub fn purge_idle_threads(&self, cutoff_ms: i64) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        for table in ["event", "turn", "round", "call", "advice", "decision", "notice", "job"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE thread_id IN (SELECT thread_id FROM thread WHERE last_event_ms < ?1)"), [cutoff_ms])?;
-        }
-        let removed = tx.execute("DELETE FROM thread WHERE last_event_ms < ?1", [cutoff_ms])?;
-        tx.commit()?;
-        Ok(removed)
-    }
-
     /// Size of the database file in bytes, for `doctor`.
     pub fn size_bytes(&self) -> Result<u64> {
         let conn = self.conn();
@@ -1587,6 +1552,69 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.thread_count().unwrap(), 1);
         assert!(store.size_bytes().unwrap() > 0);
+    }
+
+    /// 0.5.0 told by a turn's number where sending starts, and let a fork send what its source kept.
+    #[test]
+    fn what_0_5_0_kept_back_stays_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(schema::MIGRATIONS[0]).unwrap();
+        old.pragma_update(None, "user_version", 1).unwrap();
+        for (id, paused, from, extra, source) in [
+            ("whole", 0, Some(1), "{}", None),
+            ("later", 0, Some(4), "{\"lang\":\"zh\"}", None),
+            ("known", 0, Some(2), "{}", None),
+            ("resumed", 0, None, "{\"from_next_read\":true}", None),
+            ("paused", 1, Some(1), "{}", None),
+            ("new", 0, None, "{}", None),
+            ("fork", 0, Some(1), "{}", Some("later")),
+            ("fork of the fork", 0, Some(1), "{}", Some("fork")),
+            ("fork of the paused", 0, Some(1), "{}", Some("paused")),
+            ("resumed fork", 0, Some(3), "{}", Some("later")),
+            ("fork of the whole", 0, Some(1), "{}", Some("whole")),
+            ("excluded", 0, Some(1), "{}", None),
+            ("fork of the excluded", 0, Some(1), "{}", Some("excluded")),
+            ("its fork", 0, Some(1), "{}", Some("fork of the excluded")),
+            ("its resumed fork", 0, Some(3), "{}", Some("its fork")),
+        ] {
+            let sql = "INSERT INTO thread (thread_id, first_seen_ms, last_event_ms, paused, send_from_turn, extra_json, forked_from, cwd) VALUES (?1, 50, 90, ?2, ?3, ?4, ?5, ?6)";
+            let cwd = if id == "excluded" { "/work/private/a" } else { "/work/orders" };
+            old.execute(sql, params![id, paused, from, extra, source, cwd]).unwrap();
+        }
+        let settings = Settings { excluded_dirs: vec!["/work/private".into()], ..Settings::default() };
+        old.execute("INSERT INTO setting (key, value) VALUES ('settings', ?1)", [serde_json::to_string(&settings).unwrap()]).unwrap();
+        // Something was added to the second turn while it ran.
+        for (turn, number, at) in [("a", 1, 60), ("b", 2, 70), ("b", 2, 75), ("c", 3, 80)] {
+            old.execute("INSERT OR IGNORE INTO turn (thread_id, turn_id, number, status) VALUES ('known', ?1, ?2, 'completed')", params![turn, number])
+                .unwrap();
+            let sql = "INSERT INTO event (thread_id, name, turn_id, received_ms, delivery) VALUES ('known', 'UserPromptSubmit', ?1, ?2, '')";
+            old.execute(sql, params![turn, at]).unwrap();
+        }
+        drop(old);
+        let store = Store::open(&path).unwrap();
+        for (id, until) in [
+            ("whole", 0),
+            ("later", 91),
+            ("known", 70),
+            ("resumed", 91),
+            ("paused", 0),
+            ("new", 0),
+            ("fork", 50),
+            ("fork of the fork", 50),
+            ("fork of the paused", 50),
+            ("resumed fork", 91),
+            ("fork of the whole", 0),
+            ("excluded", 0),
+            ("fork of the excluded", 50),
+            ("its fork", 50),
+            ("its resumed fork", 91),
+        ] {
+            let extra = store.thread(id).unwrap().unwrap().extra;
+            assert_eq!((extra.sent_from_ms(), extra.agreed), (until, id == "resumed"), "{id}");
+        }
+        assert_eq!(store.thread("later").unwrap().unwrap().extra.lang.as_deref(), Some("zh"));
     }
 
     #[test]
@@ -1845,14 +1873,14 @@ mod tests {
         }
         store.set_send_from_turn("t1", Some(1)).unwrap();
         store.set_thread_meta("t1", &ThreadMeta { turns_seen: Some(6), ..Default::default() }).unwrap();
-        store.clear_thread("t1").unwrap();
+        store.clear_thread("t1", 50).unwrap();
         assert_eq!(store.event_count("t1").unwrap(), 0);
         assert!(store.turns("t1").unwrap().is_empty());
         let row = store.thread("t1").unwrap().unwrap();
         assert_eq!(row.send_from_turn, Some(7), "cleared turns are not sent again");
         assert_eq!(store.event_count("t2").unwrap(), 1);
         assert_eq!(store.rounds("t2", &[s::ROUND_KIND_REVIEW], None, 5).unwrap().len(), 1);
-        store.clear_all().unwrap();
+        store.clear_all(60).unwrap();
         assert_eq!(store.thread_count().unwrap(), 0);
     }
 
@@ -1862,7 +1890,7 @@ mod tests {
         store.touch_thread(&seed("old", 100)).unwrap();
         store.touch_thread(&seed("new", 900)).unwrap();
         store.add_event("old", "Stop", None, 100, "mcp_tool", &json!({})).unwrap();
-        assert_eq!(store.purge_idle_threads(500).unwrap(), 1);
+        assert_eq!(store.purge_idle_threads(500, 1000).unwrap(), 1);
         assert!(store.thread("old").unwrap().is_none());
         assert_eq!(store.event_count("old").unwrap(), 0);
         assert!(store.thread("new").unwrap().is_some());

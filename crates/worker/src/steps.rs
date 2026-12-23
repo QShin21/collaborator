@@ -271,7 +271,7 @@ async fn take_in(app: &App, ctx: &mut Ctx, number: u32) {
 }
 
 fn turn_signals(app: &App, ctx: &Ctx, number: u32) -> Signals {
-    let mut signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let mut signals = signals::detect(&ctx.snapshot, ctx.send_from(), number, &ctx.thread.state);
     // Some histories omit compaction even though the host announced it.
     if !signals.compacted
         && let Some(turn) = ctx.turn(number)
@@ -284,11 +284,13 @@ fn turn_signals(app: &App, ctx: &Ctx, number: u32) -> Signals {
 /// Ask the fast models about one finished turn and write down what they say.
 async fn check_turn(app: &App, ctx: &mut Ctx, number: u32) -> Option<(Checked, Signals)> {
     // Paused since this look began: nothing may be asked, and that is not a failed check. The look
-    // the pause set off passes the turn over, and it can be made up for afterwards.
+    // the pause set off passes the turn over, and it can be made up for afterwards. The same when
+    // the user has said since that what is there now is not to be sent.
     ctx.refresh(app);
-    if ctx.thread.paused {
+    if ctx.thread.paused || ctx.kept_back() {
         return None;
     }
+    ctx.begun = ctx.begun.max(number);
     let turn = ctx.turn(number)?;
     let (turn_id, fingerprint) = (turn.id.clone(), render::fingerprint(turn));
     let thread_id = ctx.thread_id().to_string();
@@ -693,7 +695,7 @@ async fn answer(app: &App, ctx: &mut Ctx, round: Option<i64>, question: &str) ->
     }
     working(app, ctx, Some("answering".to_string()));
     let seed = format!("{}:{round}", ctx.thread_id());
-    let signals = signals::detect(&ctx.snapshot, number, &ctx.thread.state);
+    let signals = signals::detect(&ctx.snapshot, ctx.send_from(), number, &ctx.thread.state);
     let outcome = {
         let material = material(app, ctx, number, Tier::Strong, false);
         let situation = Situation { material: &material, state: &ctx.thread.state, signals: &signals, sent: &[] };
